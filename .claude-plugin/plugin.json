@@ -1,0 +1,7 @@
+{
+  "name": "gpupool",
+  "version": "0.1.0",
+  "description": "Route GPU jobs across a DGX Spark, Kaggle, Colab and Modal with a budget ledger",
+  "author": { "name": "computebound" },
+  "skills": "./skills/"
+}

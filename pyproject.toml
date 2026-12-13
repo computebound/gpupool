@@ -1,0 +1,23 @@
+[project]
+name = "gpupool"
+version = "0.1.0"
+description = "Route agent GPU jobs across a DGX Spark, Kaggle, Colab and Modal, with a quota ledger"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+clouds = ["kaggle", "modal", "google-colab-cli"]
+test = ["pytest"]
+
+[project.scripts]
+gpupool = "gpupool.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["gpupool", "gpupool.backends"]
+
+[tool.setuptools.package-data]
+gpupool = ["config.example.toml"]

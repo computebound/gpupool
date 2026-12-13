@@ -1,0 +1,11 @@
+{
+  "name": "computebound",
+  "owner": { "name": "computebound" },
+  "plugins": [
+    {
+      "name": "gpupool",
+      "source": "./",
+      "description": "Route GPU jobs across a DGX Spark, Kaggle, Colab and Modal with a budget ledger"
+    }
+  ]
+}

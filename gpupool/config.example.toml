@@ -1,0 +1,27 @@
+# gpupool config. Copied to ~/.config/gpupool/config.toml by `gpupool init`.
+# Only set what differs from the defaults in gpupool/config.py.
+
+# Router tries backends in this order and takes the first that fits.
+order = ["spark", "kaggle", "colab", "modal"]
+
+[spark]
+host = "spark"                 # ssh alias in ~/.ssh/config, key-based login
+remote_root = "~/gpupool-jobs"
+python = "python3"             # point at a venv python if you have one
+max_concurrent = 1
+
+[kaggle]
+username = ""                  # empty = read ~/.kaggle/kaggle.json
+budget_hours = 30.0            # check the real number at kaggle.com/settings
+
+[colab]
+budget_units = 200.0           # Google AI Pro
+# Compute units per hour. Rough; correct them from `colab usage`.
+rate = { t4 = 1.8, l4 = 4.8, a100 = 11.8, h100 = 18.0 }
+# If your plan includes the 96 GB G4, add it to both tables:
+# gpus = { t4 = 15, l4 = 22, a100 = 40, h100 = 80, g4 = 96 }
+# and g4 = 10.0 in rate above.
+
+[modal]
+budget_dollars = 30.0          # Starter plan monthly credit
+allow_spend = false            # true = may bill your card past the credit

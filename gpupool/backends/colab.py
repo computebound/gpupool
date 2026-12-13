@@ -1,0 +1,91 @@
+"""Google Colab through the official Colab CLI (`pip install google-colab-cli`).
+
+Google AI Pro has no background execution, so a local driver process
+holds the session open: new session -> upload bundle -> exec runner ->
+download outputs -> stop. Keep this machine awake until the job ends.
+
+Spends Colab compute units. Check the real balance with `colab usage`.
+"""
+
+import sys
+import tarfile
+
+from .common import (BackendError, driver_log, driver_status, job_dir, kill_driver,
+                     load_spec, make_bundle, run, runner_source, save_spec, spawn_driver)
+
+
+GPU_FLAG = {"t4": "T4", "l4": "L4", "a100": "A100", "h100": "H100", "g4": "G4"}
+REMOTE_BUNDLE = "/content/gpupool_bundle.tar.gz"
+REMOTE_OUTPUTS = "/content/gpupool_outputs.tar.gz"
+
+
+def session_name(job_id):
+    return f"gp-{job_id}"
+
+
+def submit(cfg, job_id, gpu, workdir, script, args, pip, hours):
+    folder = job_dir(job_id)
+    (folder / "bundle.tar.gz").write_bytes(make_bundle(workdir))
+    save_spec(job_id, {"gpu": gpu, "script": script, "args": list(args), "pip": list(pip)})
+    spawn_driver(job_id, [sys.executable, "-m", "gpupool.backends.colab", job_id])
+    return session_name(job_id)
+
+
+def drive(job_id):
+    """Blocking. Runs inside the background driver process."""
+    spec = load_spec(job_id)
+    folder = job_dir(job_id)
+    session = session_name(job_id)
+
+    runner = runner_source("/content/src", "/content/outputs", spec["script"], spec["args"],
+                           spec["pip"], bundle_path=REMOTE_BUNDLE, exit_with_code=False)
+    runner += (
+        "\nwith tarfile.open('" + REMOTE_OUTPUTS + "', 'w:gz') as t:\n"
+        "    t.add(OUT, arcname='.')\n"
+    )
+    (folder / "runner.py").write_text(runner)
+
+    print(f"[gpupool] starting Colab session {session} on {spec['gpu']}", flush=True)
+    run(["colab", "new", "-s", session, "--gpu", GPU_FLAG[spec["gpu"]]], capture=False)
+    exit_code = 1
+    try:
+        run(["colab", "upload", "-s", session, str(folder / "bundle.tar.gz"), REMOTE_BUNDLE], capture=False)
+        output = run(["colab", "exec", "-s", session, "-f", str(folder / "runner.py")], check=False)
+        print(output, flush=True)
+        for line in output.splitlines():
+            if line.startswith("GPUPOOL_EXIT="):
+                exit_code = int(line.split("=", 1)[1])
+        run(["colab", "download", "-s", session, REMOTE_OUTPUTS, str(folder / "outputs.tar.gz")],
+            capture=False)
+    finally:
+        print(f"[gpupool] stopping Colab session {session}", flush=True)
+        run(["colab", "stop", "-s", session], check=False, capture=False)
+    return exit_code
+
+
+def status(cfg, job):
+    state = driver_status(job["id"])
+    return "failed" if state == "lost" else state
+
+
+def logs(cfg, job, tail=100):
+    return driver_log(job["id"], tail)
+
+
+def fetch(cfg, job, dest):
+    archive = job_dir(job["id"]) / "outputs.tar.gz"
+    if not archive.exists():
+        raise BackendError("no outputs yet; the job has not finished or wrote nothing")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter="data")
+    return dest
+
+
+def cancel(cfg, job):
+    kill_driver(job["id"])
+    run(["colab", "stop", "-s", job["remote_ref"]], check=False)
+
+
+if __name__ == "__main__":
+    sys.exit(drive(sys.argv[1]))
