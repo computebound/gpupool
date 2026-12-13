@@ -1,80 +1,118 @@
 # gpupool
 
-One CLI, plus a Claude Code plugin, that lets agents run GPU jobs on the free and prepaid
-compute I already have:
+A small control plane for the GPUs I can use for free or have prepaid. Agents submit jobs to
+it, and it queues them, picks a backend, runs them, tracks spend, and keeps the outputs.
 
 | backend | hardware | budget | limits |
 |---|---|---|---|
 | spark | DGX Spark (GB10, ~120 GB unified) over ssh | free | 1 job at a time |
 | kaggle | 2× T4 16 GB | ~30 h / week | 12 h sessions, no cancel, logs after the run |
-| colab | T4, L4, A100-40G, H100 | 200 compute units / month (Google AI Pro) | 12 h, this machine must stay awake |
+| colab | T4, L4, A100-40G, H100 | 200 compute units / month (Google AI Pro) | 12 h; the daemon holds the session |
 | modal | T4 … H100 | $30 / month credit | refuses to bill past the credit without `--allow-spend` |
 
-The router tries backends in that order and takes the first one with a GPU that has
-enough memory, a session long enough and budget left. `gpupool plan` shows the choice
-and why it skipped each earlier backend.
-
-## Setup
-
-```bash
-pip install -e '.[clouds]'     # gpupool + kaggle, modal, google-colab-cli
-gpupool init                   # writes ~/.config/gpupool/config.toml
+```
+ laptop / agents                       Mac mini (always on)                 compute
+ ───────────────                       ────────────────────                 ───────
+ gpupool CLI  ─┐                       gpupoold                       ┌──> DGX Spark (ssh)
+ gpupool mcp  ─┼── HTTPS (Tailscale) ─> ├ queue + priorities           ├──> Kaggle kernels
+ Claude/Codex ─┘                       ├ scheduler (every 15 s)  ─────┼──> Colab CLI sessions
+                                       ├ ledger (SQLite)              └──> Modal apps
+                                       ├ outputs per job
+ phone <── ntfy ─────────────────────  └ dashboard at /
 ```
 
-Then once per backend:
+## How scheduling works
 
-- **spark**: add a `Host spark` entry with key login to `~/.ssh/config`. Set
-  `spark.python` to a venv python on the Spark if the system python is locked.
-- **kaggle**: put an API token in `~/.kaggle/kaggle.json` (kaggle.com → Settings → API).
-  The account must be phone-verified for GPUs.
-- **colab**: `colab auth`, signed in with the account that has Google AI Pro.
-  `colab usage` shows the real unit balance.
-- **modal**: `modal setup`.
+- Each job asks for memory (`--vram`), time (`--hours`) and optionally a GPU or backend.
+- The router tries **spark → kaggle → colab → modal** and takes the first one with a GPU that
+  has enough memory, a long enough session, and budget left. The order is in the config.
+- Nothing fits (Spark busy, budgets low): the job **waits in the queue**. The reason is shown
+  on the job.
+- A backend rejects the submit (quota, auth, outage): that backend is excluded for the job
+  and the next tick tries the next backend. The job fails only when every backend has failed.
+- Higher `--priority` goes first, then oldest first.
+- Script failures are not retried: a bug fails the same way everywhere.
+- When a job ends, the daemon charges it (`wall-clock × rate`), pulls its outputs into
+  `~/.local/share/gpupool/jobs/<id>/outputs`, and sends an ntfy push if configured.
 
-`gpupool doctor` checks all of it.
-
-## Use
+## Install the control plane (Mac mini)
 
 ```bash
+git clone https://github.com/computebound/gpupool && cd gpupool
+./scripts/install-macos.sh
+```
+
+The script creates `~/.gpupool-venv` with gpupool and the Kaggle, Colab and Modal CLIs.
+It writes `~/.config/gpupool/config.toml` with a random API token and installs a launchd
+agent (`com.computebound.gpupoold`, log in `~/Library/Logs/gpupoold.log`) that restarts
+on crash and at login.
+
+Then, on the mini, set up each backend once:
+
+- **spark**: `Host spark` in `~/.ssh/config`, key login with no passphrase prompt (launchd
+  has no terminal). Set `spark.python` to a venv python on the Spark if the system python is locked.
+- **kaggle**: API token in `~/.kaggle/kaggle.json`. The account must be phone-verified for GPUs.
+- **colab**: `~/.gpupool-venv/bin/colab auth` with the Google AI Pro account.
+- **modal**: `~/.gpupool-venv/bin/modal setup`.
+- `tailscale serve --bg 8765` to reach it from your other machines, and
+  `sudo pmset -a sleep 0` so it never sleeps.
+- For pushes to your phone, set `server.ntfy_url` and subscribe to the topic in the ntfy app.
+
+Check with `~/.gpupool-venv/bin/gpupool doctor`.
+
+## Use it from anywhere
+
+```bash
+pip install -e '.[mcp]'                                  # on the laptop
+export GPUPOOL_SERVER=https://<mini>.<tailnet>.ts.net
+export GPUPOOL_TOKEN=<server.token from the mini's config>
+
 gpupool budget
 gpupool plan --vram 24 --hours 2
-gpupool submit train.py --workdir . --vram 24 --hours 2 --pip transformers -- --lr 1e-4
-gpupool status            # refresh all running jobs
+gpupool submit train.py --workdir . --vram 24 --hours 2 --pip transformers --priority 1 -- --lr 1e-4
+gpupool status            # queued + running
+gpupool jobs
 gpupool logs <job>
 gpupool fetch <job>       # -> results/<job>/
 gpupool cancel <job>
 gpupool adjust colab 12 --note "colab usage said 12 more units used"
 ```
 
-Every command takes `--json`. The job's script gets `GPUPOOL_OUTPUT_DIR`; only that
-folder comes back.
+Every command takes `--json`. The job's script gets `GPUPOOL_OUTPUT_DIR`, and only that
+folder comes back. Without `GPUPOOL_SERVER`, the CLI runs in local mode: no daemon, no
+queue, its own ledger.
 
-Smoke test: `gpupool submit hello_gpu.py --workdir examples --hours 0.1`.
+The dashboard is at `https://<mini>.<tailnet>.ts.net/`.
 
 ## Agents
 
-- Claude Code: `/plugin marketplace add computebound/gpupool`, then
-  `/plugin install gpupool@computebound`. The skill is in `skills/gpupool/SKILL.md`.
-- Codex and other harnesses: `AGENTS.md` points them at the same instructions.
+- **MCP** (any agent): `claude mcp add gpupool -e GPUPOOL_SERVER=... -e GPUPOOL_TOKEN=... -- gpupool mcp`.
+  The tools are `gpu_budget`, `gpu_plan`, `gpu_submit`, `gpu_jobs`, `gpu_job`, `gpu_logs`,
+  `gpu_fetch` and `gpu_cancel`.
+- **Claude Code plugin**: `/plugin marketplace add computebound/gpupool`, then
+  `/plugin install gpupool@computebound`. You get the skill plus the MCP server, which
+  reads `GPUPOOL_SERVER` and `GPUPOOL_TOKEN` from your environment.
+- Codex and others: `AGENTS.md`.
 
-## How it works
+## Code map
 
-- `gpupool/router.py`: picks backend and GPU.
-- `gpupool/ledger.py`: SQLite at `~/.local/share/gpupool/ledger.db`. A job holds
-  `est_hours × rate` while running and is charged `wall-clock × rate` when it ends.
-  Kaggle uses a rolling 7-day window, Colab and Modal the calendar month.
-- `gpupool/backends/`: one module per backend with the same five functions
+- `router.py`: picks backend and GPU, and computes budget rows.
+- `ledger.py`: SQLite. Holds jobs, the queue, and spend. Kaggle uses a rolling 7-day window,
+  Colab and Modal the calendar month.
+- `scheduler.py`: one `tick` refreshes running jobs, then dispatches queued ones.
+- `server.py`: FastAPI app, scheduler thread, dashboard.
+- `client.py`: HTTP client (standard library only), used by the CLI and MCP server.
+- `mcp_server.py`: MCP tools over the client.
+- `backends/`: one module per backend with the same five functions
   (`submit`, `status`, `logs`, `fetch`, `cancel`).
-  - spark: rsync + `setsid nohup bash run.sh` over ssh.
-  - kaggle: work dir inlined as a base64 tarball into one script kernel (< ~900 KB).
-  - colab: a detached local driver runs `colab new / upload / exec / download / stop`.
-  - modal: a generated `modal_app.py` per job, `modal run --detach`, outputs on a Volume.
 
 ## Caveats
 
-- Ledger costs are estimates from public rates in `gpupool/config.py`. Correct the
-  rates in your config, and correct balances with `gpupool adjust`.
-- Kaggle's per-week hours float; check kaggle.com/settings.
-- Colab's 96 GB G4 is reported as Pro+/Ultra only, so it is off by default.
-- Tested against stand-in `ssh`, `rsync`, `kaggle` and `colab` commands, not live
-  accounts yet. Run the smoke test on each backend before long jobs.
+- Ledger costs are estimates from public rates in `gpupool/config.py`. Correct the rates in
+  the config and the balances with `gpupool adjust`.
+- The dashboard has no login. Keep the daemon on localhost and Tailscale, never on a public port.
+- If the mini reboots mid-job, running Colab and Modal jobs show as failed, since their local
+  driver died. A Modal app may still finish on Modal: check `modal app list`.
+- Tested end to end against stand-in `ssh`, `rsync`, `kaggle` and `colab` commands, not live
+  accounts. Run `gpupool submit hello_gpu.py --workdir examples --hours 0.1 --backend <name>`
+  on each backend before long jobs.

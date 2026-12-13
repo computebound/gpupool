@@ -22,6 +22,22 @@ DEFAULTS = {
     # then real money).
     "order": ["spark", "kaggle", "colab", "modal"],
 
+    # gpupoold, the daemon (runs on the Mac mini)
+    "server": {
+        "host": "127.0.0.1",          # put it on the tailnet with `tailscale serve`
+        "port": 8765,
+        "token": "",                  # if set, clients must send it as a bearer token
+        "ntfy_url": "",               # e.g. https://ntfy.sh/<your-topic> for phone pushes
+        "interval": 15,               # seconds between scheduler ticks
+    },
+
+    # where the CLI and MCP server send requests. Empty = run locally, no daemon.
+    # GPUPOOL_SERVER / GPUPOOL_TOKEN environment variables override these.
+    "client": {
+        "server": "",
+        "token": "",
+    },
+
     "spark": {
         "enabled": True,
         "host": "spark",              # an ssh alias from ~/.ssh/config

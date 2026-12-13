@@ -1,53 +1,40 @@
 ---
 name: gpupool
-description: Run GPU jobs (training, evals, activation extraction, inference) on Kedar's free and prepaid compute — DGX Spark, Kaggle, Colab (Google AI Pro units), Modal credit — through the gpupool CLI. Use whenever a task needs a GPU, or asks how much GPU budget is left.
+description: Run GPU jobs (training, evals, activation extraction, inference) on Kedar's free and prepaid compute — DGX Spark, Kaggle, Colab (Google AI Pro units), Modal credit — through gpupoold, his control plane on the Mac mini. Use whenever a task needs a GPU, or asks about GPU budget or job status.
 ---
 
-# gpupool: one CLI for the Spark, Kaggle, Colab and Modal
+# gpupool
 
-`gpupool` picks a backend for a GPU job, ships the work folder, runs one
-script, tracks spend in a local ledger, and brings the outputs back.
+gpupoold (on the Mac mini) queues GPU jobs, picks a backend, runs them, tracks spend, and
+keeps outputs. Use the MCP tools (`gpu_*`) if they are loaded. Otherwise use the `gpupool`
+CLI with `--json`; it talks to the daemon when `GPUPOOL_SERVER` is set.
 
 Router order (first that fits wins): **spark → kaggle → colab → modal**.
-- spark: DGX Spark over ssh, ~120 GB unified memory, free, one job at a time.
+- spark: DGX Spark, ~120 GB unified memory, free, one job at a time.
 - kaggle: 2×T4 16 GB, ~30 h/week, 12 h per session. No cancel. Logs only after the run.
-- colab: T4/L4/A100-40G/H100, 200 compute units/month, 12 h cap. A local driver holds
-  the session open, so this machine must stay awake.
-- modal: anything up to H100, $30/month credit. Will not bill past the credit
-  without `--allow-spend`.
+- colab: T4/L4/A100-40G/H100, 200 compute units/month, 12 h cap.
+- modal: up to H100, $30/month credit. Will not bill past it without allow_spend.
 
 ## Workflow
 
-1. Check budget and pick a home for the job — always plan before submitting:
-   ```bash
-   gpupool --json budget
-   gpupool --json plan --vram 24 --hours 2
-   ```
-   `plan` returns the choice and why each earlier backend was skipped.
-2. Make the script write results to `$GPUPOOL_OUTPUT_DIR` (default `outputs/`).
-   Only that folder comes back.
-3. Submit. The work dir is shipped whole (minus .git, venvs, outputs/):
-   ```bash
-   gpupool --json submit train.py --workdir . --vram 24 --hours 2 --pip transformers -- --lr 1e-4
-   ```
-   Script arguments go after `--`. Put `--hours` close to the truth: it reserves budget.
-4. Poll, read logs, fetch:
-   ```bash
-   gpupool --json status <job>
-   gpupool logs <job> --tail 50
-   gpupool fetch <job> --dest results/<job>
-   ```
-5. If a job is wrong, `gpupool cancel <job>`. On Kaggle, give Kedar the kernel URL instead.
+1. Check what's free and where the job would go:
+   `gpu_budget`, `gpu_plan(vram_gb, hours)` — or `gpupool --json budget`, `gpupool --json plan --vram 24 --hours 2`.
+2. Make the script write results to `$GPUPOOL_OUTPUT_DIR`. Only that folder comes back.
+3. Submit: `gpu_submit(workdir=<abs path>, script="train.py", args=[...], pip=[...], vram_gb=24, hours=2)`,
+   or `gpupool --json submit train.py --workdir . --vram 24 --hours 2 --pip transformers -- --lr 1e-4`.
+   The work dir is shipped whole, minus .git, venvs and outputs/. Keep data out of it.
+4. A job may sit in `queued`: its `error` field says why (for example "spark: busy"). That is
+   normal; the daemon dispatches it when something frees up. Don't resubmit.
+5. Poll with `gpu_job` / `gpupool --json status <id>` at sensible intervals, minutes for long
+   jobs. Read logs with `gpu_logs`. When it's `done`, call `gpu_fetch(job_id, dest)`.
 
 ## Rules
 
-- Never pass `--allow-spend` unless Kedar asked for paid Modal time in this conversation.
-- Never submit more than one job to the same backend at once unless asked; Kaggle quota
-  burns per kernel.
-- Prefer small smoke runs (`--hours 0.1`) before long ones on a new backend.
-- Kaggle bundles must be under ~900 KB: keep data out of the work dir; download it inside
-  the script or use a Kaggle dataset.
-- The ledger is an estimate. If Kedar quotes a real balance, record the difference with
-  `gpupool adjust <backend> <amount> --note "..."`.
-- Forcing a backend: `--backend modal`. Forcing a GPU: `--gpu a100`.
-- First-time setup or odd errors: run `gpupool doctor` and report what is missing.
+- Never set allow_spend / `--allow-spend` unless Kedar asked for paid Modal time in this conversation.
+- Put `hours` close to the truth: it reserves budget and sets timeouts.
+- Use `priority` above 0 only for jobs Kedar is waiting on.
+- Smoke-test (`hours=0.1`) before a long run on a backend you haven't used in this task.
+- Kaggle bundles must be under ~900 KB. Download data inside the script.
+- To force a backend or GPU: `backend="modal"`, `gpu="a100"`.
+- If the daemon is unreachable, say so. Don't fall back to local mode without asking:
+  it bypasses the queue and can double-book the Spark.

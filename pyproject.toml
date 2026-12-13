@@ -1,13 +1,16 @@
 [project]
 name = "gpupool"
-version = "0.1.0"
+version = "0.2.0"
 description = "Route agent GPU jobs across a DGX Spark, Kaggle, Colab and Modal, with a quota ledger"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
 clouds = ["kaggle", "modal", "google-colab-cli"]
-test = ["pytest"]
+server = ["fastapi", "uvicorn"]
+mcp = ["mcp"]
+all = ["kaggle", "modal", "google-colab-cli", "fastapi", "uvicorn", "mcp"]
+test = ["pytest", "fastapi", "httpx"]
 
 [project.scripts]
 gpupool = "gpupool.cli:main"

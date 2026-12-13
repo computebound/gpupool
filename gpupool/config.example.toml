@@ -4,6 +4,19 @@
 # Router tries backends in this order and takes the first that fits.
 order = ["spark", "kaggle", "colab", "modal"]
 
+# gpupoold, the control plane (on the Mac mini)
+[server]
+host = "127.0.0.1"             # expose with `tailscale serve --bg 8765`
+port = 8765
+token = ""  # server token: clients send it as GPUPOOL_TOKEN
+ntfy_url = ""                  # e.g. "https://ntfy.sh/<long-random-topic>" for phone pushes
+
+# Client side (laptop, agents). Empty server = local mode, no daemon.
+# GPUPOOL_SERVER / GPUPOOL_TOKEN environment variables override these.
+[client]
+server = ""
+token = ""
+
 [spark]
 host = "spark"                 # ssh alias in ~/.ssh/config, key-based login
 remote_root = "~/gpupool-jobs"

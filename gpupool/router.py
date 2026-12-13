@@ -19,6 +19,7 @@ class Request:
     gpu: str = ""          # e.g. "a100"; empty = any GPU with enough memory
     backend: str = ""      # force one backend
     allow_spend: bool = False
+    exclude: list = field(default_factory=list)   # backends already tried and failed
 
 
 @dataclass
@@ -98,9 +99,30 @@ def plan(conn, cfg, req):
     order = [req.backend] if req.backend else cfg["order"]
     result = Plan(choice=None)
     for backend in order:
+        if backend in req.exclude:
+            result.skipped.append((backend, "already failed for this job"))
+            continue
         choice, reason = check_backend(conn, cfg, backend, req)
         if choice:
             result.choice = choice
             return result
         result.skipped.append((backend, reason))
     return result
+
+
+def budget_rows(conn, cfg):
+    """One dict per backend: budget, used, held by running jobs, left."""
+    rows = []
+    for backend in cfg["order"]:
+        budget = budget_of(cfg, backend)
+        running = len(ledger.running_jobs(conn, backend))
+        if budget is None:
+            rows.append({"backend": backend, "budget": "unlimited", "running": running})
+            continue
+        amount, unit, period = budget
+        used = ledger.spent(conn, backend, period)
+        held = ledger.reserved(conn, backend, cfg[backend].get("rate", {}))
+        rows.append({"backend": backend, "unit": unit, "period": period, "budget": amount,
+                     "used": round(used, 2), "held_by_running": round(held, 2),
+                     "left": round(amount - used - held, 2), "running": running})
+    return rows

@@ -5,6 +5,7 @@ what it cost in the backend's unit (Kaggle hours, Colab units, Modal
 dollars). Remaining budget = budget - sum(cost) in the current period.
 """
 
+import json
 import secrets
 import sqlite3
 import time
@@ -35,6 +36,16 @@ CREATE TABLE IF NOT EXISTS adjustments (
 );
 """
 
+# Columns the daemon's queue needs. Added to older ledgers on connect.
+QUEUE_COLUMNS = {
+    "priority": "INTEGER DEFAULT 0",
+    "spec": "TEXT",            # JSON: script, args, pip, vram, hours, gpu, backend, allow_spend, exclude
+    "submitted_at": "REAL",
+    "attempts": "INTEGER DEFAULT 0",
+    "error": "TEXT",           # last dispatch error, or why a queued job is waiting
+    "outputs": "TEXT",         # local folder holding fetched outputs
+}
+
 FINISHED = ("done", "failed", "cancelled")
 
 
@@ -42,10 +53,23 @@ def connect(path=None):
     if path is None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         path = DATA_DIR / "ledger.db"
-    conn = sqlite3.connect(path)
+    # check_same_thread=False: the daemon's scheduler thread and request
+    # handlers each open their own connection, but FastAPI may hand a
+    # connection between threads within one request.
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    add_missing_columns(conn)
     return conn
+
+
+def add_missing_columns(conn):
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    for name, kind in QUEUE_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+    conn.commit()
 
 
 def new_job_id():
@@ -62,12 +86,76 @@ def add_job(conn, job_id, backend, gpu, script, est_hours, remote_ref="", note="
     conn.commit()
 
 
+# --- queue (used by the daemon) -------------------------------------------
+
+def enqueue(conn, job_id, spec, priority=0):
+    conn.execute(
+        "INSERT INTO jobs (id, backend, gpu, script, status, est_hours, priority, spec, submitted_at)"
+        " VALUES (?, '', '', ?, 'queued', ?, ?, ?, ?)",
+        (job_id, spec["script"], spec["hours"], priority, json.dumps(spec), time.time()),
+    )
+    conn.commit()
+
+
+def queued_jobs(conn):
+    """Highest priority first, then oldest first."""
+    return conn.execute(
+        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY priority DESC, submitted_at ASC"
+    ).fetchall()
+
+
+def job_spec(job):
+    return json.loads(job["spec"]) if job["spec"] else {}
+
+
+def mark_dispatched(conn, job_id, backend, gpu, remote_ref):
+    conn.execute(
+        "UPDATE jobs SET status = 'running', backend = ?, gpu = ?, remote_ref = ?,"
+        " started_at = ?, attempts = attempts + 1, error = NULL WHERE id = ?",
+        (backend, gpu, remote_ref, time.time(), job_id),
+    )
+    conn.commit()
+
+
+def set_spec(conn, job_id, spec):
+    conn.execute("UPDATE jobs SET spec = ? WHERE id = ?", (json.dumps(spec), job_id))
+    conn.commit()
+
+
+def set_error(conn, job_id, message):
+    conn.execute("UPDATE jobs SET error = ? WHERE id = ?", (message, job_id))
+    conn.commit()
+
+
+def set_outputs(conn, job_id, path):
+    conn.execute("UPDATE jobs SET outputs = ? WHERE id = ?", (str(path), job_id))
+    conn.commit()
+
+
+def fail_queued(conn, job_id, message):
+    conn.execute(
+        "UPDATE jobs SET status = 'failed', ended_at = ?, error = ? WHERE id = ?",
+        (time.time(), message, job_id),
+    )
+    conn.commit()
+
+
+def cancel_queued(conn, job_id):
+    conn.execute(
+        "UPDATE jobs SET status = 'cancelled', ended_at = ? WHERE id = ? AND status = 'queued'",
+        (time.time(), job_id),
+    )
+    conn.commit()
+
+
 def get_job(conn, job_id):
     return conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
 
 
 def list_jobs(conn, limit=20):
-    return conn.execute("SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
+    return conn.execute(
+        "SELECT * FROM jobs ORDER BY COALESCE(started_at, submitted_at) DESC LIMIT ?", (limit,)
+    ).fetchall()
 
 
 def running_jobs(conn, backend):
