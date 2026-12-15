@@ -1,9 +1,9 @@
-"""MCP server (stdio) so any agent can use gpupoold as tools.
+"""MCP server (stdio) so MCP clients can use gpupoold as tools.
 
-Runs on the agent's machine and calls the daemon over HTTP, so set
-GPUPOOL_SERVER (and GPUPOOL_TOKEN if the daemon has one). Register with:
+Runs on the client machine and calls the daemon over HTTP, so set
+GPUPOOL_SERVER (and GPUPOOL_TOKEN if the daemon has one), then launch:
 
-    claude mcp add gpupool -e GPUPOOL_SERVER=https://mini.<tailnet>.ts.net -- gpupool mcp
+    gpupool mcp
 """
 
 import json
@@ -17,9 +17,9 @@ except ImportError:                         # mcp 1.x
     from mcp.server.fastmcp import FastMCP as Server
 
 
-INSTRUCTIONS = """GPU jobs for Kedar's research, on a DGX Spark, Kaggle, Colab and Modal.
+INSTRUCTIONS = """GPU job control plane across your configured SSH GPU host, Kaggle, Colab, and Modal.
 Call gpu_budget and gpu_plan before gpu_submit. Scripts must write results to
-$GPUPOOL_OUTPUT_DIR. Never set allow_spend unless Kedar asked for paid Modal time."""
+$GPUPOOL_OUTPUT_DIR. Never set allow_spend unless the user explicitly asked for paid Modal time."""
 
 server = Server("gpupool", instructions=INSTRUCTIONS)
 cfg = load_config()

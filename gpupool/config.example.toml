@@ -1,14 +1,19 @@
 # gpupool config. Copied to ~/.config/gpupool/config.toml by `gpupool init`.
 # Only set what differs from the defaults in gpupool/config.py.
+# Set `enabled = false` under any backend you do not use.
+# GPU types and VRAM are discovered from providers; you do not need to list GPUs here.
 
 # Router tries backends in this order and takes the first that fits.
 order = ["spark", "kaggle", "colab", "modal"]
 
-# gpupoold, the control plane (on the Mac mini)
+# gpupoold, the control plane daemon
 [server]
-host = "127.0.0.1"             # expose with `tailscale serve --bg 8765`
+host = "127.0.0.1"             # expose privately, e.g. `tailscale serve --bg 8765`
 port = 8765
 token = ""  # server token: clients send it as GPUPOOL_TOKEN
+dashboard_public = false       # true = allow unauthenticated GET / even when token is set
+max_bundle_mb = 100            # max decoded workdir upload size
+observation_ttl_seconds = 86400
 ntfy_url = ""                  # e.g. "https://ntfy.sh/<long-random-topic>" for phone pushes
 
 # Client side (laptop, agents). Empty server = local mode, no daemon.
@@ -17,24 +22,31 @@ ntfy_url = ""                  # e.g. "https://ntfy.sh/<long-random-topic>" for 
 server = ""
 token = ""
 
+# SSH GPU host (discrete NVIDIA workstation or unified-memory DGX Spark)
 [spark]
+enabled = true
 host = "spark"                 # ssh alias in ~/.ssh/config, key-based login
 remote_root = "~/gpupool-jobs"
 python = "python3"             # point at a venv python if you have one
 max_concurrent = 1
+memory_mode = "auto"           # auto (nvidia-smi VRAM, else free -m) | vram | unified
 
 [kaggle]
+enabled = true
 username = ""                  # empty = read ~/.kaggle/kaggle.json
 budget_hours = 30.0            # check the real number at kaggle.com/settings
 
 [colab]
-budget_units = 200.0           # Google AI Pro
-# Compute units per hour. Rough; correct them from `colab usage`.
+enabled = true
+budget_units = 200.0           # monthly compute units
+# Compute units per hour (estimates; correct them from `colab usage`).
+# Newly advertised GPUs (e.g. G4) are discovered automatically from `colab new --help`.
 rate = { t4 = 1.8, l4 = 4.8, a100 = 11.8, h100 = 18.0 }
-# If your plan includes the 96 GB G4, add it to both tables:
-# gpus = { t4 = 15, l4 = 22, a100 = 40, h100 = 80, g4 = 96 }
-# and g4 = 10.0 in rate above.
 
 [modal]
+enabled = true
 budget_dollars = 30.0          # Starter plan monthly credit
 allow_spend = false            # true = may bill your card past the credit
+# Optional GPU spec overrides and pricing estimates:
+# modal_gpu = { a100 = "A100-80GB" }
+# rate = { t4 = 0.59, l4 = 0.80, a10 = 1.10, l40s = 1.95, a100 = 2.50, h100 = 3.95 }

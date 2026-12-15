@@ -33,7 +33,7 @@ def token(cfg):
 
 
 def parent_name():
-    """Name of the program that ran us (zsh, claude, codex, ...)."""
+    """Name of the program that ran us (zsh, python, ...)."""
     try:
         out = subprocess.run(["ps", "-o", "comm=", "-p", str(os.getppid())], capture_output=True,
                              text=True, timeout=2).stdout.strip()

@@ -1,9 +1,16 @@
 [project]
 name = "gpupool"
 version = "0.3.0"
-description = "Route agent GPU jobs across a DGX Spark, Kaggle, Colab and Modal, with a quota ledger"
+description = "Lightweight GPU job control plane across SSH hosts, Kaggle, Colab, and Modal with a budget ledger"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/computebound/gpupool"
+Repository = "https://github.com/computebound/gpupool"
+Issues = "https://github.com/computebound/gpupool/issues"
 
 [project.optional-dependencies]
 clouds = ["kaggle", "six", "modal", "google-colab-cli"]

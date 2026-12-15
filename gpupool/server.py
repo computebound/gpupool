@@ -1,17 +1,19 @@
-"""gpupoold: the control plane. One process on the Mac mini.
+"""gpupoold: the control plane daemon.
 
 It owns the ledger, a job queue, and the scheduler thread that dispatches
-queued jobs and watches running ones. Agents and the CLI talk to it over
+queued jobs and watches running ones. Clients and the CLI talk to it over
 HTTP (see client.py); a dashboard is served at /.
 
     gpupool serve                    # host and port from [server] in the config
-    tailscale serve --bg <port>      # reach it from the tailnet
+    tailscale serve --bg <port>      # reach it from your tailnet
 
-GET /healthz needs no token: launchd checks, monitors and `gpupool doctor`
-use it. Everything under /api needs the token when one is set.
+GET /healthz needs no token: service checks, monitors and `gpupool doctor`
+use it. Everything under /api (and GET / unless server.dashboard_public is
+true) requires the configured token.
 """
 
 import base64
+import binascii
 import hmac
 import html
 import io
@@ -20,19 +22,21 @@ import logging.handlers
 import os
 import shutil
 import tarfile
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import __version__, ledger, router, scheduler
 from .backends import BACKENDS, BackendError
 from .backends.common import job_dir
-from .config import DATA_DIR, load_config
+from .config import DATA_DIR, DEFAULT_LOG_FILE, load_config
 
 
 SUBMIT_WAIT_SECONDS = 10     # how long POST /api/jobs waits to report where the job went
@@ -85,7 +89,7 @@ def caller(request):
 
 def setup_logging(cfg):
     """Log to a rotating file; uvicorn only reports warnings (no per-request lines)."""
-    path = Path(cfg["server"].get("log_file") or "~/Library/Logs/gpupoold.log").expanduser()
+    path = Path(cfg["server"].get("log_file") or DEFAULT_LOG_FILE).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(path, maxBytes=5_000_000, backupCount=5)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
@@ -122,7 +126,25 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
         if token and not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
             raise HTTPException(401, "bad or missing token")
 
+    def check_dashboard_auth(authorization: str = Header(default="")):
+        token = cfg["server"]["token"]
+        if not token or cfg["server"].get("dashboard_public"):
+            return
+        if hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+            return
+        if authorization.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(authorization[6:].strip()).decode("utf-8")
+                _user, _, password = decoded.partition(":")
+                if hmac.compare_digest(password.encode(), token.encode()):
+                    return
+            except (ValueError, binascii.Error):
+                pass
+        raise HTTPException(401, "authentication required",
+                            headers={"WWW-Authenticate": 'Basic realm="gpupoold"'})
+
     api = [Depends(check_token)]
+    dash = [Depends(check_dashboard_auth)]
 
     def find_job(conn, job_id):
         job = ledger.get_job(conn, job_id)
@@ -140,7 +162,8 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
                                                        body.backend, body.allow_spend))
         choice = result.choice.__dict__ if result.choice else None
         return {"choice": choice,
-                "skipped": [{"backend": b, "reason": r} for b, r in result.skipped]}
+                "skipped": [{"backend": b, "reason": r} for b, r in result.skipped],
+                "details": result.details}
 
     @app.get("/healthz")
     def healthz(conn=Depends(db)):
@@ -153,11 +176,18 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
     def submit(body: SubmitBody, request: Request, conn=Depends(db)):
         if body.backend and body.backend not in BACKENDS:
             raise HTTPException(400, f"unknown backend {body.backend}")
+        max_mb = cfg["server"].get("max_bundle_mb", 100)
+        max_bytes = int(max_mb * 1024 * 1024) if max_mb else 0
+        if max_bytes and len(body.bundle_b64) > (max_bytes * 4 // 3) + 16:
+            raise HTTPException(413, f"work dir bundle exceeds {max_mb} MB limit")
         job_id = ledger.new_job_id()
         src = job_dir(job_id) / "src"
         src.mkdir(parents=True, exist_ok=True)
         try:
             data = base64.b64decode(body.bundle_b64)
+            if max_bytes and len(data) > max_bytes:
+                shutil.rmtree(job_dir(job_id), ignore_errors=True)
+                raise HTTPException(413, f"work dir bundle exceeds {max_mb} MB limit")
             with tarfile.open(fileobj=io.BytesIO(data)) as tar:
                 tar.extractall(src, filter="data")
         except (ValueError, tarfile.TarError) as err:
@@ -249,10 +279,17 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
             raise HTTPException(409, f"no outputs yet (status {job['status']})")
         if not Path(job["outputs"]).is_dir():
             raise HTTPException(410, f"outputs folder {job['outputs']} is gone")
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-            tar.add(job["outputs"], arcname=".")
-        return Response(buffer.getvalue(), media_type="application/gzip")
+        fd, tmp_path = tempfile.mkstemp(prefix=f"gpupool-{job_id}-", suffix=".tar.gz")
+        os.close(fd)
+        try:
+            with tarfile.open(tmp_path, mode="w:gz") as tar:
+                tar.add(job["outputs"], arcname=".")
+        except Exception:
+            os.unlink(tmp_path)
+            raise
+        return FileResponse(tmp_path, media_type="application/gzip",
+                            filename=f"{job_id}-outputs.tar.gz",
+                            background=BackgroundTask(os.unlink, tmp_path))
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=api)
     def cancel(job_id: str, request: Request, conn=Depends(db)):
@@ -278,9 +315,8 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
                          source=caller(request))
         return {"ok": True}
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.get("/", response_class=HTMLResponse, dependencies=dash)
     def dashboard(conn=Depends(db)):
-        # Read-only page. Shows nothing secret, but put it behind Tailscale anyway.
         report = scheduler.health(conn, cfg["server"]["interval"]) if run_scheduler else {"ok": True}
         return render_dashboard(router.budget_rows(conn, cfg),
                                 [job_json(j) for j in ledger.list_jobs(conn, 50)],

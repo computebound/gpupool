@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install gpupoold as a launchd agent on this Mac (meant for the always-on Mac mini).
+# Install gpupoold as a launchd agent on macOS (meant for an always-on host).
 #
 #   ./scripts/install-macos.sh            install or update, then (re)start
 #   ./scripts/install-macos.sh uninstall  stop and remove the agent
@@ -117,5 +117,6 @@ Next, on this Mac:
 On each client machine:
   export GPUPOOL_SERVER=https://<this-mac>.<tailnet>.ts.net
   export GPUPOOL_TOKEN=<token from $CONFIG>
-  claude mcp add gpupool -e GPUPOOL_SERVER=\$GPUPOOL_SERVER -e GPUPOOL_TOKEN=\$GPUPOOL_TOKEN -- gpupool mcp
+  gpupool health
+  # Optional stdio MCP server: gpupool mcp (uses GPUPOOL_SERVER and GPUPOOL_TOKEN)
 EOF

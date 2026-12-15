@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS adjustments (
     cost        REAL NOT NULL,      -- positive = used, negative = refund
     note        TEXT
 );
+CREATE TABLE IF NOT EXISTS observations (
+    backend      TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    gpu          TEXT NOT NULL,     -- requested/advertised GPU name
+    variant      TEXT NOT NULL,     -- observed device variant key (e.g. device name + size)
+    vram_gb      REAL,              -- observed total VRAM per device in GB
+    vram_free_gb REAL,              -- observed free VRAM per device in GB
+    eligible     TEXT NOT NULL,     -- yes | no | unknown
+    reason       TEXT,
+    observed_at  REAL NOT NULL,
+    PRIMARY KEY (backend, account, gpu, variant)
+);
+CREATE INDEX IF NOT EXISTS observations_lookup ON observations (backend, account, gpu);
 """
 
 # Columns the daemon's queue needs. Added to older ledgers on connect.
@@ -245,9 +258,10 @@ def finish_job(conn, job_id, status, rate, error=None, ended_at=None):
     started = job["started_at"] or now
     ended = min(max(ended_at or now, started), now)
     hours = (ended - started) / 3600
+    cost = hours * rate if rate is not None else 0.0
     conn.execute(
         "UPDATE jobs SET status = ?, ended_at = ?, cost = ?, error = COALESCE(?, error) WHERE id = ?",
-        (status, ended, hours * rate, error, job_id),
+        (status, ended, cost, error, job_id),
     )
     conn.commit()
     return True
@@ -293,6 +307,36 @@ def backup(conn, folder, keep=14):
     return target
 
 
+def record_observation(conn, backend, account, gpu, variant, vram_gb=None, vram_free_gb=None,
+                       eligible="yes", reason="", observed_at=None):
+    """Record a scoped hardware or eligibility observation for (backend, account, gpu, variant)."""
+    conn.execute(
+        "INSERT INTO observations (backend, account, gpu, variant, vram_gb, vram_free_gb, eligible, reason, observed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(backend, account, gpu, variant) DO UPDATE SET"
+        " vram_gb = excluded.vram_gb, vram_free_gb = excluded.vram_free_gb,"
+        " eligible = excluded.eligible, reason = excluded.reason, observed_at = excluded.observed_at",
+        (backend, account or "default", gpu.lower(), variant or "default", vram_gb, vram_free_gb,
+         eligible, reason, observed_at or time.time()),
+    )
+    conn.commit()
+
+
+def observations(conn, backend, account, gpu=None):
+    """Return stored observations for (backend, account[, gpu]), newest first."""
+    acct = account or "default"
+    if gpu:
+        return conn.execute(
+            "SELECT * FROM observations WHERE backend = ? AND account = ? AND gpu = ?"
+            " ORDER BY observed_at DESC",
+            (backend, acct, gpu.lower()),
+        ).fetchall()
+    return conn.execute(
+        "SELECT * FROM observations WHERE backend = ? AND account = ? ORDER BY observed_at DESC",
+        (backend, acct),
+    ).fetchall()
+
+
 def adjust(conn, backend, cost, note=""):
     """Manual correction, e.g. after checking the real number on the website."""
     conn.execute(
@@ -335,5 +379,7 @@ def reserved(conn, backend, rates):
     """Budget held by jobs still running: their estimated hours times rate."""
     total = 0.0
     for job in running_jobs(conn, backend):
-        total += (job["est_hours"] or 0) * rates.get(job["gpu"], 0)
+        rate = rates.get(job["gpu"])
+        if rate is not None:
+            total += (job["est_hours"] or 0) * rate
     return total

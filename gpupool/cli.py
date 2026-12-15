@@ -92,19 +92,32 @@ def check_colab():
 
 def cmd_doctor(args, cfg):
     checks = []
-    for tool in ("ssh", "rsync", "kaggle", "colab", "modal"):
+    enabled = {name: cfg.get(name, {}).get("enabled", True) for name in BACKENDS}
+    tools = []
+    if enabled["spark"]:
+        tools.extend(("ssh", "rsync"))
+    for name in ("kaggle", "colab", "modal"):
+        if enabled[name]:
+            tools.append(name)
+    for tool in tools:
         checks.append((tool, "ok" if shutil.which(tool) else "MISSING (not on PATH)"))
-    checks.append(("kaggle credentials", kaggle_credentials()))
-    if shutil.which("colab"):
+    if enabled["kaggle"]:
+        checks.append(("kaggle credentials", kaggle_credentials()))
+    if enabled["colab"] and shutil.which("colab"):
         checks.append(("colab login", check_colab()))
-    modal_creds = Path("~/.modal.toml").expanduser().exists() or os.environ.get("MODAL_TOKEN_ID")
-    checks.append(("modal token", "ok" if modal_creds else "MISSING: run `modal setup`"))
-    try:
-        BACKENDS["spark"].ssh(cfg, "nvidia-smi --query-gpu=name --format=csv,noheader", timeout=30)
-        free = BACKENDS["spark"].available_gb(cfg)
-        checks.append(("spark ssh + nvidia-smi", f"ok, {free:.0f} GB free"))
-    except BackendError as err:
-        checks.append(("spark ssh + nvidia-smi", f"FAILED: {str(err).splitlines()[0]}"))
+    if enabled["modal"]:
+        modal_creds = Path("~/.modal.toml").expanduser().exists() or os.environ.get("MODAL_TOKEN_ID")
+        checks.append(("modal token", "ok" if modal_creds else "MISSING: run `modal setup`"))
+    if enabled["spark"]:
+        info = BACKENDS["spark"].discover(cfg)
+        if info.get("error"):
+            checks.append(("spark ssh + nvidia-smi", f"FAILED: {info['error']}"))
+        else:
+            desc = ", ".join(
+                f"{g['name']} ({g['vram_free_gb']:.0f} GB free)" if g.get("vram_free_gb") is not None else g["name"]
+                for g in info["gpus"]
+            )
+            checks.append(("spark ssh + nvidia-smi", f"ok, {desc}"))
     if is_remote(cfg):
         try:
             report = client.health(cfg)
@@ -197,7 +210,13 @@ def plan_text(data):
     lines = [f"  skip {s['backend']}: {s['reason']}" for s in data["skipped"]]
     choice = data["choice"]
     if choice:
-        lines.append(f"  -> {choice['backend']} / {choice['gpu']}, est. cost {choice['cost']:.2f} {choice['unit']}")
+        cost = f"{choice['cost']:.2f} {choice['unit']}" if choice.get("cost") is not None else f"unknown ({choice['unit']})"
+        line = f"  -> {choice['backend']} / {choice['gpu']}, est. cost {cost}"
+        if choice.get("memory") == "unknown":
+            line += " [memory unverified; will check on device]"
+        lines.append(line)
+        if choice.get("evidence"):
+            lines.append(f"     evidence ({choice.get('freshness', 'unknown')}): {choice['evidence']}")
     else:
         lines.append("  -> nothing fits now. Shorten the job, lower --vram, or pass --allow-spend for Modal.")
     return "\n".join(lines)
@@ -208,7 +227,8 @@ def local_plan(cfg, args):
                              backend=args.backend or "", allow_spend=args.allow_spend)
     result = router.plan(ledger.connect(), cfg, request)
     return {"choice": asdict(result.choice) if result.choice else None,
-            "skipped": [{"backend": b, "reason": r} for b, r in result.skipped]}
+            "skipped": [{"backend": b, "reason": r} for b, r in result.skipped],
+            "details": result.details}
 
 
 def cmd_plan(args, cfg):
@@ -250,7 +270,8 @@ def local_submit(args, cfg):
 
     job_id = ledger.new_job_id()
     ref = BACKENDS[choice["backend"]].submit(cfg, job_id, choice["gpu"], workdir, args.script,
-                                             args.script_args, args.pip, args.hours)
+                                             args.script_args, args.pip, args.hours,
+                                             vram=args.vram, provider_id=choice.get("provider_id", ""))
     ledger.add_job(conn, job_id, choice["backend"], choice["gpu"], args.script, args.hours, ref)
     emit(args, {"id": job_id, "backend": choice["backend"], "gpu": choice["gpu"], "ref": ref,
                 "est_cost": choice["cost"], "unit": choice["unit"]},

@@ -1,0 +1,16 @@
+[Unit]
+Description=gpupoold GPU job control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.gpupool-venv/bin/gpupool serve
+Environment=PATH=%h/.gpupool-venv/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+# Let background Colab/Modal driver processes survive a daemon restart.
+KillMode=process
+
+[Install]
+WantedBy=default.target

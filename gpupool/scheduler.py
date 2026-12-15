@@ -56,7 +56,58 @@ STATE = {
 
 
 def rate_for(cfg, backend, gpu):
-    return cfg.get(backend, {}).get("rate", {}).get(gpu, 0.0)
+    return cfg.get(backend, {}).get("rate", {}).get(gpu)
+
+
+def account_for(cfg, backend):
+    mod = BACKENDS.get(backend)
+    fn = getattr(mod, "account_id", None)
+    if fn is not None:
+        try:
+            return fn(cfg)
+        except Exception:
+            pass
+    return "default"
+
+
+def record_device_observation(cfg, conn, job, outcome):
+    """Persist scoped device/eligibility observations from a driver outcome."""
+    if not outcome:
+        return
+    backend = job["backend"]
+    gpu = outcome.get("gpu") or job["gpu"]
+    if not backend or not gpu:
+        return
+    account = account_for(cfg, backend)
+    device = outcome.get("device")
+    if isinstance(device, dict) and device.get("name"):
+        total_gb = device.get("total_gb")
+        free_gb = device.get("free_gb")
+        size_key = f"{total_gb:.0f}" if total_gb is not None else "unknown"
+        variant = f"{device['name']}|{size_key}"
+        ledger.record_observation(conn, backend, account, gpu, variant,
+                                  vram_gb=total_gb, vram_free_gb=free_gb,
+                                  eligible="yes", reason=outcome.get("reason", ""))
+    elif outcome.get("category") == "auth" and outcome.get("permanent"):
+        ledger.record_observation(conn, backend, account, gpu, "account_restriction",
+                                  vram_gb=None, vram_free_gb=None,
+                                  eligible="no", reason=outcome.get("reason", "not eligible"))
+
+
+def charge_probe_time(cfg, conn, job, reason):
+    """Account for any billable time spent on a pre-flight device verification probe."""
+    rate = rate_for(cfg, job["backend"], job["gpu"])
+    if not rate:
+        return 0.0
+    now = time.time()
+    started = job["started_at"] or now
+    end_time = backend_end_time(cfg, job) or now
+    ended = min(max(end_time, started), now)
+    hours = (ended - started) / 3600
+    cost = hours * rate
+    if cost > 0:
+        ledger.adjust(conn, job["backend"], cost, f"probe {job['id']}: {reason}")
+    return cost
 
 
 def request_for(spec):
@@ -89,6 +140,17 @@ def notify(cfg, title, message):
 
 # --- finishing jobs --------------------------------------------------------
 
+def backend_outcome(cfg, job):
+    """Optional structured outcome from the backend (phase, exit_code, reason, cleanup_error)."""
+    fn = getattr(BACKENDS.get(job["backend"]), "outcome_detail", None)
+    if fn is None:
+        return None
+    try:
+        return fn(cfg, job)
+    except Exception:
+        return None
+
+
 def collect_outputs(cfg, conn, job):
     dest = job_dir(job["id"]) / "outputs"
     try:
@@ -96,8 +158,13 @@ def collect_outputs(cfg, conn, job):
         ledger.set_outputs(conn, job["id"], dest)
         record(conn, job["id"], "outputs", f"saved to {dest}")
     except BackendError as err:
-        ledger.set_error(conn, job["id"], f"fetch failed: {err}")
-        record(conn, job["id"], "outputs_failed", str(err).splitlines()[0], level=logging.WARNING)
+        msg = str(err).splitlines()[0] if str(err) else type(err).__name__
+        # Preserve the primary execution/driver failure on failed jobs; keep
+        # fetch failure in the outputs_failed event (and set job.error only if
+        # the job succeeded or had no primary error recorded).
+        if job["status"] == "done" or not job["error"]:
+            ledger.set_error(conn, job["id"], f"fetch failed: {msg}")
+        record(conn, job["id"], "outputs_failed", msg, level=logging.WARNING)
 
 
 def backend_end_time(cfg, job):
@@ -112,14 +179,31 @@ def backend_end_time(cfg, job):
         return None
 
 
+def primary_failure_message(job, outcome):
+    if outcome and outcome.get("reason"):
+        return outcome["reason"]
+    if outcome and outcome.get("exit_code") is not None:
+        phase = outcome.get("phase") or "exec"
+        return f"{phase} failed (exit {outcome['exit_code']})"
+    return f"{job['backend']}/{job['gpu']} failed"
+
+
 def finish(cfg, conn, job, state, error=None):
+    caller_error = error
+    outcome = backend_outcome(cfg, job)
+    record_device_observation(cfg, conn, job, outcome)
+    if state == "failed" and not error:
+        error = primary_failure_message(job, outcome)
     rate = rate_for(cfg, job["backend"], job["gpu"])
-    end_time = backend_end_time(cfg, job) if state in ("done", "failed") and not error else None
+    end_time = backend_end_time(cfg, job) if state in ("done", "failed") and not caller_error else None
     if not ledger.finish_job(conn, job["id"], state, rate, error, end_time):
         return
     ended = ledger.get_job(conn, job["id"])
     record(conn, job["id"], state, f"on {job['backend']}/{job['gpu']}, cost {ended['cost']:.2f}"
            + (f": {error}" if error else ""))
+    if outcome and outcome.get("cleanup_error"):
+        record(conn, job["id"], "cleanup_failed",
+               f"{job['backend']}/{job['gpu']}: {outcome['cleanup_error']}", level=logging.WARNING)
     if state != "cancelled":
         collect_outputs(cfg, conn, ended)
     notify(cfg, f"gpupool {state}: {job['id']}",
@@ -152,14 +236,23 @@ def no_answer(cfg, conn, job, problem):
                f"lost: no answer from {job['backend']} for {silent_for / 3600:.1f} h ({problem})")
 
 
-def back_to_queue(cfg, conn, job, why):
+def back_to_queue(cfg, conn, job, why, permanent=False, cleanup_error=None):
     """The backend never got a job we tried to send: queue it again."""
     spec = ledger.job_spec(job)
-    router.record_failure(spec, job["backend"])
+    entry = router.record_failure(spec, job["backend"], permanent=permanent)
     ledger.set_spec(conn, job["id"], spec)
     ledger.requeue(conn, job["id"])
-    ledger.set_error(conn, job["id"], f"{job['backend']}: {why}")
-    record(conn, job["id"], "requeued", f"{job['backend']}: {why}", level=logging.WARNING)
+    where = f"{job['backend']}/{job['gpu']}" if job["gpu"] else job["backend"]
+    if permanent or entry["count"] >= router.MAX_SUBMIT_FAILURES:
+        decision = f"giving up on {job['backend']} for this job"
+    else:
+        delay = router.RETRY_BASE_SECONDS * 2 ** (entry["count"] - 1) // 60
+        decision = f"retry {job['backend']} in {delay} min; trying other eligible backends"
+    detail = f"{where}: {why} ({decision})"
+    ledger.set_error(conn, job["id"], detail)
+    record(conn, job["id"], "requeued", detail, level=logging.WARNING)
+    if cleanup_error:
+        record(conn, job["id"], "cleanup_failed", f"{where}: {cleanup_error}", level=logging.WARNING)
 
 
 def refresh_one(cfg, conn, job):
@@ -175,8 +268,28 @@ def refresh_one(cfg, conn, job):
     ledger.mark_seen(conn, job["id"])
 
     if state == "refused":
-        # the backend would not give it a machine (no capacity): nothing ran
-        back_to_queue(cfg, conn, job, "no machine available; trying elsewhere")
+        # the backend would not give it a machine (no capacity / auth): nothing ran
+        outcome = backend_outcome(cfg, job) or {}
+        record_device_observation(cfg, conn, job, outcome)
+        reason = outcome.get("reason") or "no machine available"
+        permanent = bool(outcome.get("permanent", False))
+        back_to_queue(cfg, conn, job, reason, permanent=permanent,
+                      cleanup_error=outcome.get("cleanup_error"))
+        WAKE.set()
+        return
+
+    if state == "insufficient_vram":
+        # Pre-flight verification caught an undersized device before user code ran:
+        # record the observation, account for billable probe time, and requeue with bounded fallback.
+        outcome = backend_outcome(cfg, job) or {}
+        record_device_observation(cfg, conn, job, outcome)
+        reason = outcome.get("reason") or "allocated device had insufficient VRAM"
+        probe_cost = charge_probe_time(cfg, conn, job, reason)
+        if probe_cost > 0:
+            record(conn, job["id"], "probe_charged",
+                   f"{job['backend']}/{job['gpu']} probe cost {probe_cost:.4f}: {reason}")
+        back_to_queue(cfg, conn, job, reason, permanent=False,
+                      cleanup_error=outcome.get("cleanup_error"))
         WAKE.set()
         return
 
@@ -266,9 +379,15 @@ def dispatch_one(cfg, conn, job):
             return False
         record(conn, job["id"], "dispatching", f"to {choice.backend}/{choice.gpu} as {ref}")
         try:
-            ref = backend.submit(cfg, job["id"], choice.gpu, job_dir(job["id"]) / "src",
-                                 spec["script"], spec.get("args", []), spec.get("pip", []),
-                                 spec.get("hours", 1.0)) or ref
+            try:
+                ref = backend.submit(cfg, job["id"], choice.gpu, job_dir(job["id"]) / "src",
+                                     spec["script"], spec.get("args", []), spec.get("pip", []),
+                                     spec.get("hours", 1.0), vram=spec.get("vram", 0),
+                                     provider_id=choice.provider_id) or ref
+            except TypeError:
+                ref = backend.submit(cfg, job["id"], choice.gpu, job_dir(job["id"]) / "src",
+                                     spec["script"], spec.get("args", []), spec.get("pip", []),
+                                     spec.get("hours", 1.0)) or ref
         except BackendError as err:
             if str(err).startswith("timed out"):
                 # The backend may have the job even though the command did
@@ -290,8 +409,8 @@ def dispatch_one(cfg, conn, job):
         ledger.mark_running(conn, job["id"], ref)
         if choice.backend == "spark":
             spark.forget_memory()         # the job will use memory: measure again
-        record(conn, job["id"], "running", f"on {choice.backend}/{choice.gpu} as {ref}, "
-                                           f"est. {choice.cost:.2f} {choice.unit}")
+        est = f"est. {choice.cost:.2f} {choice.unit}" if choice.cost is not None else f"est. unknown ({choice.unit})"
+        record(conn, job["id"], "running", f"on {choice.backend}/{choice.gpu} as {ref}, {est}")
         return True
 
 

@@ -1,36 +1,39 @@
 """Load gpupool settings: budgets, rates, and backend options.
 
 Settings live in ~/.config/gpupool/config.toml. Anything missing there
-falls back to DEFAULTS below. Rates are rough public figures; edit them
-in your config when you learn the real numbers for your account.
+falls back to DEFAULTS below. GPU inventories and VRAM ceilings are
+discovered from providers rather than hardcoded as routing authorities.
+Rates are rough public estimates; edit them in your config for your account.
 """
 
 import copy
 import os
+import sys
 import tomllib
 from pathlib import Path
 
 
 CONFIG_PATH = Path(os.environ.get("GPUPOOL_CONFIG", "~/.config/gpupool/config.toml")).expanduser()
 DATA_DIR = Path(os.environ.get("GPUPOOL_HOME", "~/.local/share/gpupool")).expanduser()
+DEFAULT_LOG_FILE = "~/Library/Logs/gpupoold.log" if sys.platform == "darwin" else str(DATA_DIR / "gpupoold.log")
 
 
 DEFAULTS = {
     # Order in which the router tries backends. First one that fits wins.
-    # Spark first (already paid for), then Kaggle (weekly quota, use it or
-    # lose it), then Colab (monthly compute units), then Modal (credit,
-    # then real money).
     "order": ["spark", "kaggle", "colab", "modal"],
 
-    # gpupoold, the daemon (runs on the Mac mini)
+    # gpupoold, the daemon (runs on an always-on host)
     "server": {
-        "host": "127.0.0.1",          # put it on the tailnet with `tailscale serve`
+        "host": "127.0.0.1",          # put it on your private network / tailnet
         "port": 8765,
-        "token": "",                  # if set, clients must send it as a bearer token
+        "token": "",                  # if set, clients (and dashboard unless dashboard_public=true) must authenticate
+        "dashboard_public": False,    # set true to serve GET / without auth even when token is set
+        "max_bundle_mb": 100,         # max decoded workdir tarball size accepted on POST /api/jobs
+        "observation_ttl_seconds": 86400,  # expire cached provider/device observations after 24 h
         "ntfy_url": "",               # e.g. https://ntfy.sh/<your-topic> for phone pushes
         "interval": 15,               # seconds between scheduler ticks
         "lost_after_minutes": 180,    # a running job whose backend stays unreachable this long is failed
-        "log_file": "~/Library/Logs/gpupoold.log",   # rotated at 5 MB, 5 files kept
+        "log_file": DEFAULT_LOG_FILE, # rotated at 5 MB, 5 files kept
     },
 
     # where the CLI and MCP server send requests. Empty = run locally, no daemon.
@@ -46,9 +49,10 @@ DEFAULTS = {
         "remote_root": "~/gpupool-jobs",
         "python": "python3",
         "max_concurrent": 1,
-        "gpus": {"gb10": 120},        # usable unified memory in GB
-        "check_memory": True,         # ask the Spark how much memory is free before sending a job
-        "reserve_gb": 4,              # keep this much free for the OS
+        "gpus": {},                   # optional overrides; discovered live via SSH by default
+        "check_memory": True,         # ask the host how much memory is free before sending a job
+        "memory_mode": "auto",        # auto (nvidia-smi VRAM, else free -m) | vram | unified
+        "reserve_gb": 4,              # keep this much free for the OS / overhead
     },
 
     "kaggle": {
@@ -57,30 +61,30 @@ DEFAULTS = {
         "budget_hours": 30.0,         # per period
         "period": "week",
         "max_session_hours": 12.0,
-        "gpus": {"t4": 16},           # 2x T4, 16 GB each
-        "accelerator": {"t4": "NvidiaTeslaT4"},
+        "gpus": {},                   # optional overrides; discovered via `kaggle kernels push --help`
+        "accelerator": {},            # optional custom alias -> Kaggle accelerator ID
         "rate": {"t4": 1.0},          # quota hours per wall-clock hour
     },
 
     "colab": {
         "enabled": True,
-        "budget_units": 200.0,        # Google AI Pro: 200 compute units / month
+        "account": "",                # optional label to scope observations across Google accounts
+        "budget_units": 200.0,        # monthly compute units
         "period": "month",
-        "max_session_hours": 12.0,    # no background execution on AI Pro
-        # G4 (96 GB) is reported as Pro+/Ultra only; add it here if your plan has it.
-        "gpus": {"t4": 15, "l4": 22, "a100": 40, "h100": 80},
+        "max_session_hours": 12.0,
+        "gpus": {},                   # optional overrides; discovered via `colab new --help`
         "rate": {"t4": 1.8, "l4": 4.8, "a100": 11.8, "h100": 18.0},
     },
 
     "modal": {
         "enabled": True,
+        "profile": "",                # optional Modal profile name to scope observations
         "budget_dollars": 30.0,       # Starter plan credit / month
         "period": "month",
         "allow_spend": False,         # never go past the free credit unless true
         "max_session_hours": 24.0,
-        "gpus": {"t4": 16, "l4": 24, "a10": 24, "l40s": 48, "a100": 80, "h100": 80},
-        "modal_gpu": {"t4": "T4", "l4": "L4", "a10": "A10", "l40s": "L40S",
-                      "a100": "A100-80GB", "h100": "H100"},
+        "gpus": {},                   # optional overrides; any Modal GPU spec works dynamically
+        "modal_gpu": {},              # optional custom alias -> Modal GPU string (e.g. a100 = "A100-80GB")
         "rate": {"t4": 0.59, "l4": 0.80, "a10": 1.10, "l40s": 1.95,
                  "a100": 2.50, "h100": 3.95},
         "volume": "gpupool-outputs",
