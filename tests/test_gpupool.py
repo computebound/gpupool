@@ -55,6 +55,8 @@ def test_colab_40_and_41_gb_a100_boundary_is_read_only_and_never_hardcoded(cfg, 
         calls.append(cmd)
         if cmd == ["colab", "new", "--help"]:
             return "--gpu <str> GPU accelerator variant. Supported: T4, L4, G4, H100, A100."
+        if cmd == ["colab", "usage"]:
+            return "Current balance: 1332.84 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"
         raise AssertionError(f"planning must not run {cmd}")
 
     monkeypatch.setattr(colab, "run", fake_run)
@@ -65,7 +67,7 @@ def test_colab_40_and_41_gb_a100_boundary_is_read_only_and_never_hardcoded(cfg, 
     assert p41.choice is not None and p41.choice.backend == "colab" and p41.choice.gpu == "a100"
     assert p41.choice.memory == "unknown"
     assert p41.choice.freshness in ("live", "cached")
-    assert all(c == ["colab", "new", "--help"] for c in calls)
+    assert all(c in (["colab", "new", "--help"], ["colab", "usage"]) for c in calls)
 
 
 def test_multiple_memory_sizes_under_one_gpu_and_account_scoping(cfg, conn):
@@ -107,8 +109,19 @@ def test_newly_advertised_accelerators_work_without_source_edits(cfg, conn, monk
     colab.clear_discovery_cache()
     kaggle.clear_discovery_cache()
 
-    monkeypatch.setattr(colab, "run", lambda cmd, **kw: "--gpu Supported: T4, G4, B200.")
-    monkeypatch.setattr(kaggle, "run", lambda cmd, **kw: "--accelerator e.g. 'NvidiaL4' or 'NvidiaTeslaT4'. Retired accelerators such as 'NvidiaTeslaP100'.")
+    def fake_colab_run(cmd, **kw):
+        if cmd == ["colab", "usage"]:
+            return "Current balance: 100.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"
+        return "--gpu Supported: T4, G4, B200."
+
+    def fake_kaggle_run(cmd, **kw):
+        if cmd[:2] == ["kaggle", "quota"]:
+            return json.dumps([{"resource": "GPU", "used": "0.00h", "remaining": "30.00h",
+                                "total": "30.00h", "refreshAt": "2099-01-01T00:00:00+00:00"}])
+        return "--accelerator e.g. 'NvidiaL4' or 'NvidiaTeslaT4'. Retired accelerators such as 'NvidiaTeslaP100'."
+
+    monkeypatch.setattr(colab, "run", fake_colab_run)
+    monkeypatch.setattr(kaggle, "run", fake_kaggle_run)
 
     p_colab = router.plan(conn, cfg, router.Request(vram_gb=80, hours=0.1, gpu="b200", backend="colab"))
     assert p_colab.choice is not None and p_colab.choice.gpu == "b200" and p_colab.choice.provider_id == "B200"
@@ -168,9 +181,9 @@ def test_runner_preflight_blocks_user_code_on_insufficient_vram(tmp_path):
     assert insuff is not None and insuff["required_gb"] == 41.0
 
 
-def test_kaggle_budget_runs_out(cfg, conn):
+def test_kaggle_budget_runs_out(cfg, conn, offline_discovery):
     cfg["spark"]["enabled"] = False
-    ledger.adjust(conn, "kaggle", 29.5)
+    offline_discovery["kaggle_remaining"] = 0.5
     result = router.plan(conn, cfg, router.Request(vram_gb=8, hours=2))
     assert result.choice.backend == "colab"
 
@@ -191,7 +204,7 @@ def test_modal_refuses_to_spend_past_credit(cfg, conn):
 def test_running_jobs_hold_budget(cfg, conn):
     ledger.add_job(conn, "j1", "kaggle", "t4", "a.py", 25)
     left = router.remaining(conn, cfg, "kaggle")
-    assert left == pytest.approx(5)
+    assert left == pytest.approx(5, abs=0.05)
 
 
 def test_finish_charges_wall_clock(conn):
@@ -409,3 +422,172 @@ def test_doctor_skips_disabled_backends(cfg, monkeypatch, capsys):
     rc = cli.cmd_doctor(args, cfg)
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == {}
+
+
+# --- Issue #5: direct provider balances/quotas & no hardcoded allowances ----
+
+def test_direct_provider_balance_parsers_and_metadata(cfg, monkeypatch):
+    """Issue #5: Colab, Kaggle, Modal, and Spark report direct provider readings with source,
+    units, timestamp, freshness, and distinct statuses (no hardcoded balances)."""
+    import importlib
+    from gpupool.backends import colab, modal_backend
+    importlib.reload(colab)
+    importlib.reload(kaggle)
+    importlib.reload(modal_backend)
+    colab.clear_discovery_cache()
+    kaggle.clear_discovery_cache()
+    modal_backend.clear_discovery_cache()
+
+    # Colab: live balance far above old hardcoded 200 default
+    monkeypatch.setattr(colab, "run", lambda cmd, **kw:
+                        "Current balance: 1332.84 compute units\nUsage rate: 1.80/hr\nActive assignments: 1\n")
+    cb = colab.balance(cfg, force=True)
+    assert cb["status"] == "known" and cb["remaining"] == 1332.84
+    assert cb["usage_rate_per_hour"] == 1.8 and cb["active_assignments"] == 1
+    assert cb["source"] == "colab usage" and cb["unit"] == "units" and cb["freshness"] == "live"
+
+    # Kaggle: direct GPU quota JSON with reset timestamp
+    monkeypatch.setattr(kaggle, "run", lambda cmd, **kw: json.dumps([
+        {"resource": "GPU", "used": "12.50h", "remaining": "17.50h", "total": "30.00h",
+         "refreshAt": "2026-12-19T00:00:00+00:00"},
+    ]))
+    kb = kaggle.balance(cfg, force=True)
+    assert kb["status"] == "known" and kb["remaining"] == 17.5 and kb["used"] == 12.5
+    assert kb["total"] == 30.0 and kb["resets_at"] == "2026-12-19T00:00:00+00:00"
+
+    # Modal: reports usage & billed_cost separately when remaining_credits is unsupported
+    monkeypatch.setattr(modal_backend, "run", lambda cmd, **kw: json.dumps({
+        "metered_cost": "1.85", "billed_cost": "0.00",
+        "adjustments": {"credits": "-1.54"},
+    }))
+    mb = modal_backend.balance(cfg, force=True)
+    assert mb["status"] == "unsupported" and mb["remaining"] is None
+    assert mb["used"] == 1.85 and mb["billed_cost"] == 0.0 and mb["credits_applied"] == 1.54
+
+    # Spark: monetary balance is explicitly not_applicable
+    sb = spark.balance(cfg)
+    assert sb["status"] == "not_applicable" and sb["monetary_balance"] == "not_applicable"
+    assert sb["devices"][0]["name"] == "gb10"
+
+
+def test_external_usage_topups_and_explicit_user_cap(cfg, conn, offline_discovery):
+    """Issue #5: external usage and top-ups reflect immediately; explicit user spend_cap
+    is tracked separately and the tighter constraint governs routing."""
+    # External usage drops Colab balance to 2.0 units -> blocks 1h H100 (18 units)
+    offline_discovery["colab_remaining"] = 2.0
+    p_low = router.plan(conn, cfg, router.Request(vram_gb=48, hours=1.0, gpu="h100", backend="colab"))
+    assert p_low.choice is None
+    assert p_low.details[0]["constraint"] == "provider_balance"
+
+    # Account top-up raises Colab balance to 1332.84 units -> allows 10h H100 (180 units)
+    offline_discovery["colab_remaining"] = 1332.84
+    p_high = router.plan(conn, cfg, router.Request(vram_gb=48, hours=10.0, gpu="h100", backend="colab"))
+    assert p_high.choice is not None and p_high.choice.constraint == "provider_balance"
+
+    # Explicit user spend_cap tighter than provider balance limits routing & reports user_cap
+    cfg["colab"]["spend_cap"] = 50.0
+    p_capped = router.plan(conn, cfg, router.Request(vram_gb=48, hours=4.0, gpu="h100", backend="colab"))
+    assert p_capped.choice is None
+    assert p_capped.details[0]["constraint"] == "user_cap"
+
+
+def test_overlapping_reservations_not_double_counted(cfg, conn, offline_discovery):
+    """Issue #5: elapsed runtime already reflected in provider balance is not subtracted twice."""
+    now = time.time()
+    offline_discovery["colab_remaining"] = 50.0
+    # 2h A100 job started 1h ago (rate 11.8/h): 1h already reflected in live balance, 1h pending (11.8)
+    ledger.add_job(conn, "j_overlap", "colab", "a100", "a.py", 2.0)
+    conn.execute("UPDATE jobs SET started_at = ? WHERE id = 'j_overlap'", (now - 3600,))
+    conn.commit()
+    view = router.evaluate_budget(conn, cfg, "colab", now=now)
+    assert view["held_by_running"] == pytest.approx(23.6, abs=0.1)
+    assert view["pending_unbilled"] == pytest.approx(11.8, abs=0.1)
+    assert view["provider_left"] == pytest.approx(38.2, abs=0.1)
+
+
+def test_modal_unsupported_balance_and_expired_credits_preserve_spend_guard(cfg, conn, offline_discovery, monkeypatch):
+    """Issue #5: when Modal cannot verify remaining credit, unauthorized paid overages are blocked;
+    expired credits report zero and block unless --allow-spend."""
+    from gpupool.backends import modal_backend
+    # 1. Provider exposes usage without remaining credit balance (status='unsupported')
+    offline_discovery["modal_remaining"] = None
+    offline_discovery["modal_used"] = 4.5
+    offline_discovery["modal_billed"] = 0.0
+    p_unverified = router.plan(conn, cfg, router.Request(gpu="h100", hours=1.0, backend="modal"))
+    assert p_unverified.choice is None
+    assert p_unverified.details[0]["category"] == "budget_unverified"
+    assert "4.50" in p_unverified.details[0]["reason"]
+
+    # Explicit user cap bounds it when billed_cost == 0
+    cfg["modal"]["spend_cap"] = 20.0
+    p_capped = router.plan(conn, cfg, router.Request(gpu="h100", hours=1.0, backend="modal"))
+    assert p_capped.choice is not None and p_capped.choice.constraint == "user_cap"
+
+    # Once provider reports billed_cost > 0 (past credits), block without --allow-spend
+    offline_discovery["modal_billed"] = 0.50
+    p_billed = router.plan(conn, cfg, router.Request(gpu="h100", hours=1.0, backend="modal"))
+    assert p_billed.choice is None and p_billed.details[0]["constraint"] == "provider_billed_overage"
+    p_paid = router.plan(conn, cfg, router.Request(gpu="h100", hours=1.0, backend="modal", allow_spend=True))
+    assert p_paid.choice is not None and "PAID" in p_paid.choice.unit
+
+    # 2. Expired credits -> confirmed zero, blocked without --allow-spend
+    cfg["modal"]["spend_cap"] = None
+    monkeypatch.setattr(modal_backend, "balance", lambda c, force=False, now=None: {
+        "backend": "modal", "account": "default", "source": "modal billing summary",
+        "unit": "dollars", "status": "known", "supports": {"balance": True, "usage": True, "expiration": True},
+        "remaining": 25.0, "used": 5.0, "total": None, "billed_cost": 0.0,
+        "resets_at": None, "expires_at": "2020-01-01T00:00:00+00:00",
+        "observed_at": now or time.time(), "freshness": "live", "error": None,
+    })
+    p_exp = router.plan(conn, cfg, router.Request(gpu="h100", hours=1.0, backend="modal"))
+    assert p_exp.choice is None and p_exp.details[0]["constraint"] == "provider_expired"
+
+
+def test_missing_creds_outage_confirmed_zero_and_new_backend_without_hardcoded_allowance(cfg, conn, monkeypatch):
+    """Issue #5: distinguish confirmed zero vs unknown outage; new backends need zero hardcoded allowances."""
+    from gpupool.backends import BACKENDS, colab
+
+    # Confirmed zero balance
+    monkeypatch.setattr(colab, "balance", lambda c, force=False, now=None: {
+        "backend": "colab", "account": "default", "source": "colab usage",
+        "unit": "units", "status": "zero", "supports": {"balance": True},
+        "remaining": 0.0, "used": None, "total": None, "billed_cost": None,
+        "resets_at": None, "expires_at": None, "observed_at": now or time.time(),
+        "freshness": "live", "error": None,
+    })
+    row_zero = router.evaluate_budget(conn, cfg, "colab")
+    assert row_zero["status"] == "zero" and row_zero["left"] == 0.0
+
+    # Provider outage / missing creds -> status='unknown', NEVER invents a balance
+    monkeypatch.setattr(colab, "balance", lambda c, force=False, now=None: (_ for _ in ()).throw(
+        common.BackendError("not logged in")
+    ))
+    row_err = router.evaluate_budget(conn, cfg, "colab")
+    assert row_err["status"] == "unknown" and row_err["left"] is None and "not logged in" in row_err["error"]
+    assert router.plan(conn, cfg, router.Request(gpu="t4", hours=1.0, backend="colab")).choice is None
+
+    # Brand-new future backend needs zero hardcoded allowances in config.py
+    class NewCloudBackend:
+        def discover(self, c):
+            return {"backend": "newcloud", "account": "acct1", "source": "api", "freshness": "live",
+                    "observed_at": time.time(),
+                    "gpus": [{"name": "rtx5090", "provider_id": "RTX5090", "vram_gb": None,
+                              "vram_free_gb": None, "vram_source": "unknown", "rate": 1.25,
+                              "eligible": "yes", "evidence": "api catalog"}],
+                    "error": None, "error_kind": None}
+
+        def balance(self, c, force=False, now=None):
+            return {"backend": "newcloud", "account": "acct1", "source": "newcloud api",
+                    "unit": "credits", "status": "known",
+                    "supports": {"balance": True, "usage": False, "reset": False, "expiration": False},
+                    "remaining": 42.0, "used": None, "total": None, "billed_cost": None,
+                    "resets_at": None, "expires_at": None,
+                    "observed_at": now or time.time(), "freshness": "live", "error": None}
+
+    monkeypatch.setitem(BACKENDS, "newcloud", NewCloudBackend())
+    cfg["newcloud"] = {"enabled": True}
+    cfg["order"] = ["newcloud"]
+    rows = router.budget_rows(conn, cfg)
+    assert len(rows) == 1 and rows[0]["left"] == 42.0 and rows[0]["unit"] == "credits"
+    p = router.plan(conn, cfg, router.Request(vram_gb=24, hours=2.0))
+    assert p.choice is not None and p.choice.backend == "newcloud" and p.choice.cost == 2.5

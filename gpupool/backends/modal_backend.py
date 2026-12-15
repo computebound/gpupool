@@ -1,18 +1,20 @@
 """Modal serverless GPUs.
 
-Modal accepts arbitrary GPU strings dynamically (e.g. T4, L4, L40S, A100-80GB,
-H100, H200, B200), so newly advertised accelerators work without source edits.
-We write a small Modal app per job (modal_app.py in the job folder) and start
-`modal run --detach` in a background driver. The job writes outputs to a Modal
-Volume; `gpupool fetch` pulls them down with `modal volume get`.
+GPU pricing and catalog are discovered read-only from `modal billing rates --json`
+(with dynamic support for any Modal GPU spec). Workspace billing usage and credit
+adjustments are read directly from `modal billing summary --json`.
 
-Spends Modal credit ($30/month on Starter). Past that it bills your card, so
-the router refuses to go over (or run with unknown pricing) unless you pass
---allow-spend.
+Because Modal's billing summary reports metered/billed cost and credits applied
+rather than an explicit remaining credit balance, gpupool reports usage separately
+and preserves the prohibition on unauthorized paid overages whenever available
+credit cannot be verified (unless the user sets an explicit spend_cap or passes
+--allow-spend).
 """
 
+import json
 import os
 import time
+from datetime import datetime, timezone
 
 from .common import (BackendError, driver_ended_at, driver_log, driver_status, job_dir, kill_driver,
                      make_bundle, parse_device_probe, run, runner_source, spawn_driver)
@@ -42,9 +44,83 @@ def main():
     job.remote()
 '''
 
+_rates_cache = {"at": 0.0, "account": None, "rates": None}
+_balance_cache = {"at": 0.0, "account": None, "result": None}
+RATES_CACHE_SECONDS = 300
+
+
+def clear_discovery_cache():
+    _rates_cache.update(at=0.0, account=None, rates=None)
+    _balance_cache.update(at=0.0, account=None, result=None)
+
 
 def account_id(cfg):
     return cfg.get("modal", {}).get("profile") or os.environ.get("MODAL_PROFILE") or "default"
+
+
+def _profile_args(cfg):
+    prof = cfg.get("modal", {}).get("profile") or os.environ.get("MODAL_PROFILE") or ""
+    return ["--profile", prof] if prof else []
+
+
+def _to_float(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso_past(iso_str, now):
+    if not iso_str:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return now >= dt.timestamp()
+    except ValueError:
+        return False
+
+
+def parse_billing_rates(text):
+    """Parse `modal billing rates --json` into {normalized_gpu: (provider_id, rate)}."""
+    data = json.loads(text)
+    parsed = {}
+    for key, val in data.items():
+        if not key.startswith("gpu_hour_cost_"):
+            continue
+        rate = _to_float(val)
+        if rate is None:
+            continue
+        suffix = key[len("gpu_hour_cost_"):].lower()
+        provider_id = suffix.replace("_", "-").upper()
+        name = suffix.replace("_", "-")
+        parsed[name] = (provider_id, rate)
+        # Convenient base alias when a single-memory or common name matches (e.g. a10g -> a10, a100-80gb -> a100)
+        if name == "a10g" and "a10" not in parsed:
+            parsed["a10"] = ("A10", rate)
+    if "a100-80gb" in parsed and "a100" not in parsed:
+        parsed["a100"] = parsed["a100-80gb"]
+    return parsed
+
+
+def live_rates(cfg, force=False, now=None):
+    """Read-only pricing table from `modal billing rates --json`."""
+    acct = account_id(cfg)
+    now = now or time.time()
+    if (not force and _rates_cache["rates"] is not None
+            and _rates_cache["account"] == acct
+            and now - _rates_cache["at"] < RATES_CACHE_SECONDS):
+        return _rates_cache["rates"], "cached"
+    try:
+        out = run(["modal", "billing", "rates", "--json", *_profile_args(cfg)], timeout=30)
+        parsed = parse_billing_rates(out)
+        _rates_cache.update(at=now, account=acct, rates=parsed)
+        return parsed, "live"
+    except (BackendError, ValueError):
+        return {}, "unknown"
 
 
 def resolve_modal_gpu(cfg, gpu, provider_id=""):
@@ -59,48 +135,145 @@ def resolve_modal_gpu(cfg, gpu, provider_id=""):
 
 
 def discover(cfg):
-    """Read-only capability report for Modal.
-
-    Modal does not expose an unauthenticated GPU catalog CLI; configured rates
-    and custom GPU entries seed default candidates, while any explicitly
-    requested GPU spec is accepted dynamically without source edits.
-    """
+    """Read-only capability report for Modal using live `modal billing rates --json`
+    plus optional config entries and dynamic GPU spec acceptance."""
     section = cfg.get("modal", {})
-    rates = section.get("rate", {})
+    cfg_rates = section.get("rate", {})
     custom_map = section.get("modal_gpu", {})
     custom_gpus = section.get("gpus", {})
+    fetched_rates, freshness = live_rates(cfg)
 
-    names = []
-    for source in (rates, custom_map, custom_gpus):
-        for name in source:
-            low = name.lower()
-            if low not in names:
-                names.append(low)
-
-    gpus = []
-    for name in names:
-        gpus.append({
+    seen = {}
+    for name, (pid, rate) in fetched_rates.items():
+        effective_rate = cfg_rates.get(name, rate)
+        seen[name] = {
             "name": name,
-            "provider_id": resolve_modal_gpu(cfg, name),
+            "provider_id": custom_map.get(name) or pid,
             "vram_gb": None,
             "vram_free_gb": None,
             "vram_source": "unknown",
-            "rate": rates.get(name),
+            "rate": effective_rate,
             "eligible": "unknown",
-            "evidence": f"modal GPU spec {resolve_modal_gpu(cfg, name)}; VRAM verified on container start",
-        })
+            "evidence": f"modal billing rates lists {pid} (${effective_rate:.2f}/h); VRAM verified on start",
+        }
+
+    for source in (cfg_rates, custom_map, custom_gpus):
+        for name in source:
+            low = name.lower()
+            if low not in seen:
+                pid = resolve_modal_gpu(cfg, low)
+                seen[low] = {
+                    "name": low,
+                    "provider_id": pid,
+                    "vram_gb": None,
+                    "vram_free_gb": None,
+                    "vram_source": "unknown",
+                    "rate": cfg_rates.get(low),
+                    "eligible": "unknown",
+                    "evidence": f"modal GPU spec {pid}; VRAM verified on start",
+                }
 
     return {
         "backend": "modal",
         "account": account_id(cfg),
-        "source": "config_and_dynamic",
-        "freshness": "unknown",
+        "source": "modal billing rates" if fetched_rates else "config_and_dynamic",
+        "freshness": freshness,
         "observed_at": time.time(),
         "accepts_dynamic_gpu": True,
-        "gpus": gpus,
+        "gpus": list(seen.values()),
         "error": None,
         "error_kind": None,
     }
+
+
+def parse_billing_summary(text):
+    """Parse `modal billing summary --json`.
+
+    Always extracts metered_cost, billed_cost, and credits_applied. If a Modal
+    workspace/API also exposes remaining credits or expiration fields, extracts
+    them too without inventing defaults.
+    """
+    data = json.loads(text)
+    adj = data.get("adjustments") or {}
+    credits_raw = _to_float(adj.get("credits"))
+    credits_applied = abs(credits_raw) if credits_raw is not None else None
+    remaining = None
+    for key in ("remaining_credits", "credits_remaining", "credit_balance"):
+        if key in data and data[key] is not None:
+            remaining = _to_float(data[key])
+            break
+    expires_at = data.get("credits_expires_at") or data.get("credit_expires_at") or data.get("expires_at")
+    return {
+        "metered_cost": _to_float(data.get("metered_cost")),
+        "billed_cost": _to_float(data.get("billed_cost")),
+        "credits_applied": credits_applied,
+        "remaining": remaining,
+        "expires_at": expires_at,
+    }
+
+
+def balance(cfg, force=False, now=None):
+    """Read-only billing summary from `modal billing summary --json`."""
+    acct = account_id(cfg)
+    now = now or time.time()
+    ttl = cfg.get("server", {}).get("balance_ttl_seconds", 120)
+    if (not force and _balance_cache["result"] is not None
+            and _balance_cache["account"] == acct):
+        cached = dict(_balance_cache["result"])
+        age = now - _balance_cache["at"]
+        if age <= ttl:
+            cached["freshness"] = "cached"
+            return cached
+
+    supports = {"balance": False, "usage": True, "reset": False, "expiration": True}
+    try:
+        out = run(["modal", "billing", "summary", "--json", *_profile_args(cfg)], timeout=30)
+        parsed = parse_billing_summary(out)
+    except (BackendError, ValueError) as err:
+        msg = str(err).splitlines()[0] if str(err) else type(err).__name__
+        return {
+            "backend": "modal", "account": acct, "source": "modal billing summary",
+            "unit": "dollars", "status": "unknown", "supports": supports,
+            "remaining": None, "used": None, "total": None,
+            "billed_cost": None, "credits_applied": None,
+            "resets_at": None, "expires_at": None,
+            "observed_at": now, "freshness": "unknown", "error": msg,
+        }
+
+    rem = parsed["remaining"]
+    expires_at = parsed["expires_at"]
+    expired = _iso_past(expires_at, now)
+    if rem is not None:
+        supports = dict(supports, balance=True)
+        if expired or rem <= 0:
+            status = "zero"
+            rem = 0.0
+        else:
+            status = "known"
+    else:
+        status = "unsupported"
+
+    result = {
+        "backend": "modal",
+        "account": acct,
+        "source": "modal billing summary",
+        "unit": "dollars",
+        "status": status,
+        "supports": supports,
+        "remaining": round(rem, 4) if rem is not None else None,
+        "used": round(parsed["metered_cost"], 4) if parsed["metered_cost"] is not None else None,
+        "total": None,
+        "billed_cost": round(parsed["billed_cost"], 4) if parsed["billed_cost"] is not None else None,
+        "credits_applied": round(parsed["credits_applied"], 4) if parsed["credits_applied"] is not None else None,
+        "expired": expired,
+        "resets_at": None,
+        "expires_at": expires_at,
+        "observed_at": now,
+        "freshness": "live",
+        "error": None,
+    }
+    _balance_cache.update(at=now, account=acct, result=result)
+    return result
 
 
 def app_name(job_id):
@@ -120,9 +293,6 @@ def submit(cfg, job_id, gpu, workdir, script, args, pip, hours, vram=0, provider
     runner = runner_source("/root/src", f"/outputs/{job_id}", script, args, pip,
                            bundle_path="/root/bundle.tar.gz", exit_with_code=False,
                            min_vram_gb=vram)
-    # Persist exit code outside the job's output dir so a lost local driver
-    # can distinguish a clean finish from a crash. sys.exit inside a Modal
-    # function reads as a crash even for 0, so raise only on failure.
     runner += (
         f"os.makedirs('/outputs/_status', exist_ok=True)\n"
         f"open('/outputs/_status/{job_id}', 'w').write(str(result.returncode))\n"

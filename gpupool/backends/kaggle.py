@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .common import BackendError, encode, job_dir, make_bundle, run, runner_source
@@ -21,11 +22,101 @@ from .common import BackendError, encode, job_dir, make_bundle, run, runner_sour
 
 MAX_BUNDLE_BYTES = 900_000
 _discover_cache = {"at": 0.0, "result": None}
+_balance_cache = {"at": 0.0, "account": None, "result": None}
 DISCOVER_CACHE_SECONDS = 300
 
 
 def clear_discovery_cache():
     _discover_cache.update(at=0.0, result=None)
+    _balance_cache.update(at=0.0, account=None, result=None)
+
+
+def _parse_hours(value):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)", str(value))
+    return float(match.group(1)) if match else None
+
+
+def _iso_past(iso_str, now):
+    if not iso_str:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return now >= dt.timestamp()
+    except ValueError:
+        return False
+
+
+def parse_quota_json(text):
+    """Parse `kaggle quota --format json` output and extract the GPU quota row."""
+    data = json.loads(text)
+    rows = data if isinstance(data, list) else [data]
+    for row in rows:
+        if str(row.get("resource", "")).upper() == "GPU":
+            return {
+                "used": _parse_hours(row.get("used")),
+                "remaining": _parse_hours(row.get("remaining")),
+                "total": _parse_hours(row.get("total")),
+                "resets_at": row.get("refreshAt") or row.get("resets_at"),
+            }
+    return None
+
+
+def balance(cfg, force=False, now=None):
+    """Read-only GPU quota from `kaggle quota --format json` (never starts a kernel)."""
+    acct = account_id(cfg)
+    now = now or time.time()
+    ttl = cfg.get("server", {}).get("balance_ttl_seconds", 120)
+    if (not force and _balance_cache["result"] is not None
+            and _balance_cache["account"] == acct):
+        cached = dict(_balance_cache["result"])
+        expired_reset = _iso_past(cached.get("resets_at"), now)
+        age = now - _balance_cache["at"]
+        if age <= ttl and not expired_reset:
+            cached["freshness"] = "cached"
+            return cached
+
+    supports = {"balance": True, "usage": True, "reset": True, "expiration": False}
+    try:
+        out = run(["kaggle", "quota", "--format", "json"], timeout=30)
+        parsed = parse_quota_json(out)
+        if parsed is None or parsed["remaining"] is None:
+            raise BackendError(f"no GPU row in kaggle quota output")
+    except (BackendError, ValueError) as err:
+        msg = str(err).splitlines()[0] if str(err) else type(err).__name__
+        return {
+            "backend": "kaggle", "account": acct, "source": "kaggle quota",
+            "unit": "hours", "status": "unknown", "supports": supports,
+            "remaining": None, "used": None, "total": None, "billed_cost": None,
+            "resets_at": None, "expires_at": None,
+            "observed_at": now, "freshness": "unknown", "error": msg,
+        }
+
+    rem = parsed["remaining"]
+    result = {
+        "backend": "kaggle",
+        "account": acct,
+        "source": "kaggle quota",
+        "unit": "hours",
+        "status": "zero" if rem <= 0 else "known",
+        "supports": supports,
+        "remaining": round(rem, 4),
+        "used": round(parsed["used"], 4) if parsed["used"] is not None else None,
+        "total": round(parsed["total"], 4) if parsed["total"] is not None else None,
+        "billed_cost": None,
+        "resets_at": parsed["resets_at"],
+        "expires_at": None,
+        "observed_at": now,
+        "freshness": "live",
+        "error": None,
+    }
+    _balance_cache.update(at=now, account=acct, result=result)
+    return result
 
 
 def username(cfg):

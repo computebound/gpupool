@@ -56,7 +56,14 @@ STATE = {
 
 
 def rate_for(cfg, backend, gpu):
-    return cfg.get(backend, {}).get("rate", {}).get(gpu)
+    configured = cfg.get(backend, {}).get("rate", {}).get(gpu)
+    if configured is not None:
+        return configured
+    discovery = router.discover_backend(cfg, backend)
+    for entry in discovery.get("gpus", []):
+        if entry["name"].lower() == (gpu or "").lower() and entry.get("rate") is not None:
+            return entry["rate"]
+    return None
 
 
 def account_for(cfg, backend):
@@ -361,7 +368,7 @@ def dispatch_one(cfg, conn, job):
             return False
         spec = ledger.job_spec(job)
         request = request_for(spec)
-        plan = router.plan(conn, cfg, request)
+        plan = router.plan(conn, cfg, request, refresh_balances=True)
         if plan.choice is None:
             keep_waiting(cfg, conn, job, request, plan)
             return False

@@ -41,6 +41,7 @@ CAPACITY_MARKERS = (
 )
 
 _discover_cache = {"at": 0.0, "result": None}
+_balance_cache = {"at": 0.0, "account": None, "result": None}
 DISCOVER_CACHE_SECONDS = 300
 
 
@@ -50,6 +51,77 @@ def account_id(cfg):
 
 def clear_discovery_cache():
     _discover_cache.update(at=0.0, result=None)
+    _balance_cache.update(at=0.0, account=None, result=None)
+
+
+def parse_usage_output(text):
+    """Parse `colab usage` output into balance, usage_rate_per_hour, active_assignments."""
+    clean = ANSI_RE.sub("", str(text or ""))
+    bal_m = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", clean, re.IGNORECASE)
+    rate_m = re.search(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)", clean, re.IGNORECASE)
+    act_m = re.search(r"Active assignments:\s*([0-9]+)", clean, re.IGNORECASE)
+    if not bal_m:
+        return None
+    return {
+        "remaining": float(bal_m.group(1)),
+        "usage_rate_per_hour": float(rate_m.group(1)) if rate_m else None,
+        "active_assignments": int(act_m.group(1)) if act_m else None,
+    }
+
+
+def balance(cfg, force=False, now=None):
+    """Read-only compute-unit balance from `colab usage` (never allocates a GPU)."""
+    acct = account_id(cfg)
+    now = now or time.time()
+    ttl = cfg.get("server", {}).get("balance_ttl_seconds", 120)
+    if (not force and _balance_cache["result"] is not None
+            and _balance_cache["account"] == acct):
+        age = now - _balance_cache["at"]
+        cached = dict(_balance_cache["result"])
+        cached["freshness"] = "cached" if age <= ttl else "stale"
+        if age <= ttl:
+            return cached
+
+    supports = {"balance": True, "usage": False, "reset": False, "expiration": False}
+    try:
+        out = run(["colab", "usage"], timeout=30)
+        parsed = parse_usage_output(out)
+        if parsed is None:
+            raise BackendError(f"unexpected colab usage output: {sanitize_reason(out)}")
+    except BackendError as err:
+        reason = sanitize_reason(err)
+        result = {
+            "backend": "colab", "account": acct, "source": "colab usage",
+            "unit": "units", "status": "unknown", "supports": supports,
+            "remaining": None, "used": None, "total": None, "billed_cost": None,
+            "usage_rate_per_hour": None, "active_assignments": None,
+            "resets_at": None, "expires_at": None,
+            "observed_at": now, "freshness": "unknown", "error": reason,
+        }
+        return result
+
+    rem = parsed["remaining"]
+    result = {
+        "backend": "colab",
+        "account": acct,
+        "source": "colab usage",
+        "unit": "units",
+        "status": "zero" if rem <= 0 else "known",
+        "supports": supports,
+        "remaining": round(rem, 4),
+        "used": None,
+        "total": None,
+        "billed_cost": None,
+        "usage_rate_per_hour": parsed["usage_rate_per_hour"],
+        "active_assignments": parsed["active_assignments"],
+        "resets_at": None,
+        "expires_at": None,
+        "observed_at": now,
+        "freshness": "live",
+        "error": None,
+    }
+    _balance_cache.update(at=now, account=acct, result=result)
+    return result
 
 
 def parse_supported_gpus(help_text):

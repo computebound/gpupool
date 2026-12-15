@@ -31,7 +31,7 @@ def as_text(data):
 
 @server.tool()
 def gpu_budget() -> str:
-    """Budget left on each backend (Kaggle hours, Colab units, Modal dollars) and running jobs."""
+    """Direct provider balances/quotas, usage, freshness, explicit user caps, and running jobs."""
     return as_text(client.budget(cfg))
 
 

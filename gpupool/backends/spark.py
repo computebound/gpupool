@@ -262,6 +262,62 @@ def discover(cfg):
     return result
 
 
+def balance(cfg, force=False):
+    """Read-only availability reading for a self-hosted SSH GPU machine.
+
+    Monetary balance is not applicable for unmetered local/SSH hardware;
+    live device availability and free memory come from the host probe.
+    """
+    if force:
+        forget_memory()
+    info = discover(cfg)
+    now = info.get("observed_at") or time.time()
+    if info.get("error"):
+        return {
+            "backend": "spark",
+            "account": info.get("account", account_id(cfg)),
+            "source": "ssh_probe",
+            "unit": "GB",
+            "status": "unknown",
+            "monetary_balance": "not_applicable",
+            "supports": {"balance": False, "usage": False, "reset": False, "expiration": False, "memory": True},
+            "remaining": None,
+            "used": None,
+            "total": None,
+            "billed_cost": None,
+            "resets_at": None,
+            "expires_at": None,
+            "observed_at": now,
+            "freshness": info.get("freshness", "unknown"),
+            "devices": [],
+            "error": info["error"],
+        }
+    devices = [
+        {"name": g["name"], "provider_id": g["provider_id"],
+         "total_gb": g.get("vram_gb"), "free_gb": g.get("vram_free_gb")}
+        for g in info.get("gpus", [])
+    ]
+    return {
+        "backend": "spark",
+        "account": info.get("account", account_id(cfg)),
+        "source": "ssh_probe",
+        "unit": "GB",
+        "status": "not_applicable",
+        "monetary_balance": "not_applicable",
+        "supports": {"balance": False, "usage": False, "reset": False, "expiration": False, "memory": True},
+        "remaining": None,
+        "used": None,
+        "total": None,
+        "billed_cost": None,
+        "resets_at": None,
+        "expires_at": None,
+        "observed_at": now,
+        "freshness": info.get("freshness", "live"),
+        "devices": devices,
+        "error": None,
+    }
+
+
 def run_script(python, script, args, pip):
     py = shell_path(python)
     lines = [

@@ -4,12 +4,12 @@ A small, self-hosted control plane for pooling the GPUs you already own or have 
 Submit jobs from the CLI, HTTP API, or MCP server; `gpupoold` queues them, routes each job to the
 first backend that fits, tracks budget/spend in SQLite, and collects outputs.
 
-| backend | hardware | budget | limits |
+| backend | hardware | balance / quota source | limits |
 |---|---|---|---|
-| `spark` (SSH host) | any SSH Linux GPU box (discrete NVIDIA or unified-memory DGX Spark) | free | 1 job at a time by default |
-| `kaggle` | 2x T4 16 GB | ~30 h / week | 12 h sessions, no cancel, logs after the run |
-| `colab` | T4, L4, A100-40G, H100 | monthly compute units | 12 h; the daemon holds the session |
-| `modal` | T4 ... H100 | monthly starter credit ($30) | refuses to bill past credit without `--allow-spend` |
+| `spark` (SSH host) | any SSH Linux GPU box (discrete NVIDIA or unified-memory DGX Spark) | `not_applicable` (live memory via SSH) | 1 job at a time by default |
+| `kaggle` | discovered from `kaggle kernels push --help` | live from `kaggle quota --format json` | 12 h sessions, no cancel, logs after the run |
+| `colab` | discovered from `colab new --help` | live from `colab usage` | 12 h; the daemon holds the session |
+| `modal` | live from `modal billing rates --json` + dynamic specs | usage from `modal billing summary --json` (explicit `spend_cap` or `--allow-spend`) | never allows unauthorized paid overages |
 
 Enable only the backends you use (`enabled = false` under any section in `config.toml`).
 

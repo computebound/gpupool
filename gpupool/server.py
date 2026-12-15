@@ -331,13 +331,32 @@ def render_dashboard(budgets, jobs, events=(), report=None):
 
     budget_rows = ""
     for b in budgets:
-        if b["budget"] == "unlimited":
-            budget_rows += "<tr>" + cell(b["backend"]) + cell("unlimited") + cell("") + cell("") \
-                + cell(b["running"]) + "</tr>"
+        status = b.get("status", "unknown")
+        if status == "not_applicable":
+            devs = ", ".join(
+                f"{d['name']} ({d['free_gb']:.0f} GB free)" if d.get("free_gb") is not None else d["name"]
+                for d in (b.get("devices") or [])
+            ) or "n/a"
+            budget_rows += "<tr>" + cell(b["backend"]) + cell("n/a (self-hosted)") + cell(devs) \
+                + cell(f"{b.get('source', '')} ({b.get('freshness', '')})") + cell(b.get("running", 0)) + "</tr>"
         else:
-            budget_rows += "<tr>" + cell(b["backend"]) + cell(f"{b['left']} {b['unit']}") \
-                + cell(f"{b['used']} used, {b['held_by_running']} held") \
-                + cell(f"{b['budget']} / {b['period']}") + cell(b["running"]) + "</tr>"
+            left_s = f"{b['left']} {b['unit']}" if b.get("left") is not None else status
+            detail_parts = []
+            if b.get("provider_remaining") is not None:
+                detail_parts.append(f"provider {b['provider_remaining']}")
+            if b.get("provider_used") is not None:
+                detail_parts.append(f"provider used {b['provider_used']}")
+            if b.get("billed_cost") is not None:
+                detail_parts.append(f"billed {b['billed_cost']}")
+            if b.get("local_used"):
+                detail_parts.append(f"local {b['local_used']}")
+            if b.get("held_by_running"):
+                detail_parts.append(f"held {b['held_by_running']}")
+            if b.get("user_cap") is not None:
+                detail_parts.append(f"cap {b['user_cap']}")
+            budget_rows += "<tr>" + cell(b["backend"]) + cell(left_s) + cell(", ".join(detail_parts)) \
+                + cell(f"{b.get('source', '')} ({b.get('freshness', '')}; {b.get('limiting_constraint', '')})") \
+                + cell(b.get("running", 0)) + "</tr>"
 
     job_rows = ""
     for j in jobs:

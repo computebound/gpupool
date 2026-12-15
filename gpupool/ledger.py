@@ -353,7 +353,10 @@ def period_start(period, now=None):
             so rolling is the safe, conservative choice).
     month = first day of the current calendar month, UTC.
     """
-    now = now or datetime.now(timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif isinstance(now, (int, float)):
+        now = datetime.fromtimestamp(now, timezone.utc)
     if period == "week":
         return (now - timedelta(days=7)).timestamp()
     if period == "month":
@@ -376,10 +379,33 @@ def spent(conn, backend, period, now=None):
 
 
 def reserved(conn, backend, rates):
-    """Budget held by jobs still running: their estimated hours times rate."""
+    """Total estimated budget held by jobs currently active on `backend`."""
     total = 0.0
     for job in running_jobs(conn, backend):
         rate = rates.get(job["gpu"])
         if rate is not None:
             total += (job["est_hours"] or 0) * rate
+    return total
+
+
+def pending_reserved(conn, backend, rates, now=None, as_of=None):
+    """Unbilled remaining reservation for active jobs on `backend`.
+
+    When a provider balance was observed at `as_of`, elapsed runtime up to
+    `as_of` is already reflected in that balance; subtracting only the
+    remaining estimated duration avoids double-counting active usage.
+    """
+    ref_time = as_of if as_of is not None else (now or time.time())
+    total = 0.0
+    for job in running_jobs(conn, backend):
+        rate = rates.get(job["gpu"])
+        if rate is None:
+            continue
+        est = job["est_hours"] or 0.0
+        if job["status"] == "running" and job["started_at"] and as_of is not None:
+            elapsed_h = max(0.0, (ref_time - job["started_at"]) / 3600.0)
+            rem_h = max(0.0, est - elapsed_h)
+        else:
+            rem_h = est
+        total += rem_h * rate
     return total

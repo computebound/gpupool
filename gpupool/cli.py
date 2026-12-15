@@ -188,12 +188,48 @@ def cmd_mcp(args, cfg):
 def budget_text(rows):
     lines = []
     for row in rows:
-        if row["budget"] == "unlimited":
-            lines.append(f"{row['backend']:7} unlimited, {row['running']} running")
+        backend = row["backend"]
+        status = row.get("status", "unknown")
+        src = row.get("source") or backend
+        fresh = row.get("freshness") or "unknown"
+        if status == "not_applicable":
+            devs = ", ".join(
+                f"{d['name']} ({d['free_gb']:.0f} GB free)" if d.get("free_gb") is not None else d["name"]
+                for d in (row.get("devices") or [])
+            ) or "host devices"
+            lines.append(f"{backend:7} monetary balance: n/a ({devs}), {row['running']} running  [{src}, {fresh}]")
+            continue
+
+        unit = row.get("unit", "units")
+        if row.get("left") is not None:
+            head = f"{row['left']:8.2f} {unit} available"
         else:
-            lines.append(f"{row['backend']:7} {row['left']:8.1f} {row['unit']} left of {row['budget']} "
-                         f"per {row['period']} (used {row['used']}, held {row['held_by_running']})")
-    lines.append("Ledger numbers are estimates. Real balances: `colab usage`, kaggle.com/settings, modal.com/usage")
+            head = f"{status:>16}"
+        parts = []
+        if row.get("provider_remaining") is not None:
+            p = f"provider remaining {row['provider_remaining']}"
+            if row.get("provider_total") is not None:
+                p += f"/{row['provider_total']}"
+            parts.append(p)
+        if row.get("provider_used") is not None:
+            parts.append(f"provider used {row['provider_used']}")
+        if row.get("billed_cost") is not None:
+            parts.append(f"billed {row['billed_cost']}")
+        if row.get("local_used"):
+            parts.append(f"local {row['local_used']}")
+        if row.get("pending_unbilled"):
+            parts.append(f"pending {row['pending_unbilled']}")
+        if row.get("user_cap") is not None:
+            parts.append(f"user cap {row['user_cap']} ({row.get('user_cap_left')} left)")
+        if row.get("resets_at"):
+            parts.append(f"resets {row['resets_at']}")
+        if row.get("expires_at"):
+            parts.append(f"expires {row['expires_at']}")
+        if row.get("error"):
+            parts.append(f"error: {row['error']}")
+        detail = "; ".join(parts)
+        constraint = row.get("limiting_constraint") or status
+        lines.append(f"{backend:7} {head}  ({detail})  [{src}, {fresh}, constraint={constraint}]")
     return "\n".join(lines)
 
 

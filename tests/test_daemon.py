@@ -28,6 +28,15 @@ class FakeBackend:
             return self._real_module.discover(cfg)
         return None
 
+    # Forward balance() to the real module if present so tests exercise real budget logic.
+    def balance(self, cfg, force=False, now=None):
+        if self._real_module is not None and hasattr(self._real_module, "balance"):
+            try:
+                return self._real_module.balance(cfg, force=force, now=now)
+            except TypeError:
+                return self._real_module.balance(cfg, force=force)
+        return None
+
     def remote_ref(self, cfg, job_id):
         return f"ref-{job_id}"
 
@@ -553,7 +562,7 @@ def test_colab_exit_75_after_allocation_runs_once_and_fails(env, clock, monkeypa
     assert job["cost"] > 0                         # normal usage accounting
 
 
-def test_colab_capacity_refusal_falls_back_uncharged_and_respects_pin_and_cap(env, clock, monkeypatch):
+def test_colab_capacity_refusal_falls_back_uncharged_and_respects_pin_and_cap(env, clock, monkeypatch, offline_discovery):
     """Issue #3: confirmed 503 capacity refusal requeues uncharged with diagnostics,
     falls back to Modal, and respects backend pins, budget limits, and retry cap."""
     def mock_cli_503(cmd, **kw):
@@ -591,7 +600,7 @@ def test_colab_capacity_refusal_falls_back_uncharged_and_respects_pin_and_cap(en
     assert ledger.spent(conn, "colab", "month") == 0
 
     # 3. Budget-blocked fallback (Modal out of budget): waits instead of bypassing budget
-    ledger.adjust(conn, "modal", 30.0)
+    offline_discovery["modal_remaining"] = 0.0
     j3 = queue(conn, vram=48, hours=0.5, gpu="h100")
     _prepare_src(tmp_path, j3)
     scheduler.tick(cfg, conn)                      # colab tries & refuses
@@ -709,3 +718,42 @@ def test_colab_insufficient_vram_releases_charges_probe_records_observation_and_
     assert "probe_charged" in events and "requeued" in events
     obs = ledger.observations(conn, "colab", colab.account_id(cfg), "a100")
     assert len(obs) == 1 and obs[0]["vram_gb"] == 40.0
+
+
+def test_stale_balance_and_quota_reset_refresh_before_dispatch(env, clock, monkeypatch):
+    """Issue #5: stale balances and past reset timestamps refresh before dispatch."""
+    cfg, conn, fakes, _ = env
+    cfg["spark"]["enabled"] = False
+    calls = {"n": 0}
+    t0 = clock["t"]
+
+    def fake_kaggle_bal(c, force=False, now=None):
+        calls["n"] += 1
+        if not force:
+            # Stale reading from before the reset timestamp showing 0.0h remaining
+            return {
+                "backend": "kaggle", "account": "alice", "source": "kaggle quota",
+                "unit": "hours", "status": "zero", "supports": {"balance": True, "reset": True},
+                "remaining": 0.0, "used": 30.0, "total": 30.0, "billed_cost": None,
+                "resets_at": "2020-01-01T00:00:00+00:00", "expires_at": None,
+                "observed_at": t0 - 600, "freshness": "cached", "error": None,
+            }
+        # Forced refresh sees post-reset 30.0h quota
+        return {
+            "backend": "kaggle", "account": "alice", "source": "kaggle quota",
+            "unit": "hours", "status": "known", "supports": {"balance": True, "reset": True},
+            "remaining": 30.0, "used": 0.0, "total": 30.0, "billed_cost": None,
+            "resets_at": "2099-01-01T00:00:00+00:00", "expires_at": None,
+            "observed_at": now or clock["t"], "freshness": "live", "error": None,
+        }
+
+    fakes["kaggle"].balance = fake_kaggle_bal
+    job_id = queue(conn, vram=8, hours=1.0, backend="kaggle")
+    # Read-only plan without force sees stale/zero reading
+    p_stale = router.plan(conn, cfg, router.Request(vram_gb=8, hours=1.0, backend="kaggle"), now=clock["t"])
+    assert p_stale.choice is None
+    # Dispatch forces refresh when stale/past reset and dispatches cleanly!
+    scheduler.tick(cfg, conn)
+    row = ledger.get_job(conn, job_id)
+    assert row["status"] == "running" and row["backend"] == "kaggle"
+    assert calls["n"] >= 2

@@ -1,18 +1,18 @@
-"""Pick a backend and GPU for a job using provider capability discovery and
-scoped runtime observations rather than hardcoded GPU/VRAM ceilings.
+"""Pick a backend and GPU for a job using direct provider capability discovery,
+direct provider balances/quotas, explicit user caps, and scoped observations.
 
-A job asks for: minimum GPU memory, estimated hours, and optionally a
-specific GPU or backend. Planning is strictly read-only: it never allocates
-resources, and it reports evidence, freshness, and uncertainty alongside the
-chosen backend or skip reasons.
+Planning and budget checks are strictly read-only: they never allocate GPUs
+or start paid sessions, and they report source, units, timestamps, freshness,
+uncertainty, and which constraint limited a decision.
 """
 
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from . import ledger
 from .backends import BACKENDS, BackendError
-from .config import budget_of
+from .config import user_cap_of
 
 
 # A backend that refuses a submit is retried after a pause that doubles each
@@ -71,33 +71,41 @@ class Choice:
     memory: str = "unknown"        # verified | unknown
     freshness: str = "unknown"     # live | cached | stale | unknown
     evidence: str = ""
+    constraint: str = ""           # which budget/availability constraint governs this choice
 
 
 @dataclass
 class Plan:
     choice: Choice | None
     skipped: list = field(default_factory=list)   # (backend, reason)
-    # backends that can never take this job as asked (unsupported hardware,
-    # session cap, over whole budget). If every backend is in here, the job
-    # fails at once instead of waiting forever.
     impossible: list = field(default_factory=list)
-    # Structured per-backend diagnostics: backend, category, reason, permanent, freshness, evidence
     details: list = field(default_factory=list)
-
-
-def remaining(conn, cfg, backend):
-    """Budget left this period, after finished jobs and running reservations."""
-    budget = budget_of(cfg, backend)
-    if budget is None:
-        return float("inf")
-    amount, _unit, period = budget
-    used = ledger.spent(conn, backend, period)
-    held = ledger.reserved(conn, backend, cfg[backend].get("rate", {}))
-    return amount - used - held
 
 
 def observation_ttl(cfg):
     return cfg.get("server", {}).get("observation_ttl_seconds", 86400)
+
+
+def balance_ttl(cfg):
+    return cfg.get("server", {}).get("balance_ttl_seconds", 120)
+
+
+def _iso_past(iso_str, now):
+    if not iso_str:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return now >= dt.timestamp()
+    except ValueError:
+        return False
+
+
+def _iso_ts(ts):
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
 
 
 def discover_backend(cfg, backend):
@@ -112,7 +120,6 @@ def discover_backend(cfg, backend):
                     "freshness": "unknown", "observed_at": None, "gpus": [],
                     "error": str(err).splitlines()[0], "error_kind": "unreachable"}
 
-    # Fallback for test doubles that do not implement discover().
     section = cfg.get(backend, {})
     rates = section.get("rate", {})
     names = list(section.get("gpus", {}).keys()) or list(rates.keys()) or ["default"]
@@ -127,11 +134,225 @@ def discover_backend(cfg, backend):
             "vram_source": "config" if mem is not None else "unknown",
             "rate": rates.get(name),
             "eligible": "unknown",
-            "evidence": "test backend fallback",
+            "evidence": "backend fallback",
         })
     return {"backend": backend, "account": "default", "source": "fallback",
             "freshness": "unknown", "observed_at": None, "gpus": gpus,
             "error": None, "error_kind": None}
+
+
+def provider_balance(cfg, backend, force=False, now=None, refresh_if_stale=False):
+    """Read-only balance/quota reading from a backend, with staleness & expiry checks."""
+    now = now or time.time()
+    mod = BACKENDS.get(backend)
+    fn = getattr(mod, "balance", None)
+    if fn is None:
+        return {
+            "backend": backend, "account": "default", "source": "none",
+            "unit": cfg.get(backend, {}).get("unit") or "units",
+            "status": "unsupported", "supports": {"balance": False, "usage": False, "reset": False, "expiration": False},
+            "remaining": None, "used": None, "total": None, "billed_cost": None,
+            "resets_at": None, "expires_at": None, "observed_at": now,
+            "freshness": "unknown", "error": "backend does not implement balance()",
+        }
+
+    def _call(do_force):
+        try:
+            return fn(cfg, force=do_force, now=now)
+        except TypeError:
+            try:
+                return fn(cfg, force=do_force)
+            except TypeError:
+                return fn(cfg)
+
+    try:
+        reading = dict(_call(force))
+    except BackendError as err:
+        return {
+            "backend": backend, "account": "default", "source": backend,
+            "unit": cfg.get(backend, {}).get("unit") or "units",
+            "status": "unknown", "supports": {},
+            "remaining": None, "used": None, "total": None, "billed_cost": None,
+            "resets_at": None, "expires_at": None, "observed_at": now,
+            "freshness": "unknown", "error": str(err).splitlines()[0],
+        }
+
+    # Check if a cached reading is stale or past its reset timestamp.
+    obs_at = reading.get("observed_at")
+    ttl = balance_ttl(cfg)
+    past_reset = _iso_past(reading.get("resets_at"), now)
+    is_stale = (obs_at is not None and (now - obs_at) > ttl) or past_reset
+    if is_stale and (force or refresh_if_stale) and reading.get("status") not in ("not_applicable",):
+        try:
+            reading = dict(_call(True))
+            obs_at = reading.get("observed_at")
+            past_reset = _iso_past(reading.get("resets_at"), now)
+            is_stale = (obs_at is not None and (now - obs_at) > ttl) or past_reset
+        except BackendError as err:
+            reading["error"] = str(err).splitlines()[0]
+            reading["status"] = "unknown"
+
+    if is_stale and reading.get("status") in ("known", "zero"):
+        reading["freshness"] = "stale"
+        reading["status"] = "stale"
+
+    # Check explicit credit expiration.
+    if _iso_past(reading.get("expires_at"), now) and reading.get("status") in ("known", "zero", "stale"):
+        reading["expired"] = True
+        reading["remaining"] = 0.0
+        reading["status"] = "zero"
+
+    return reading
+
+
+def _effective_rates(cfg, backend, discovery=None):
+    rates = dict(cfg.get(backend, {}).get("rate", {}))
+    if discovery:
+        for entry in discovery.get("gpus", []):
+            if entry.get("rate") is not None and entry["name"] not in rates:
+                rates[entry["name"]] = entry["rate"]
+    return rates
+
+
+def evaluate_budget(conn, cfg, backend, force=False, now=None, discovery=None, refresh_if_stale=False):
+    """Combine direct provider balance, explicit user cap, local spend, and
+    non-double-counted reservations into a single transparent budget view."""
+    now = now or time.time()
+    bal = provider_balance(cfg, backend, force=force, now=now, refresh_if_stale=refresh_if_stale)
+    rates = _effective_rates(cfg, backend, discovery)
+    running = len(ledger.running_jobs(conn, backend))
+    full_held = ledger.reserved(conn, backend, rates)
+
+    status = bal.get("status", "unknown")
+    unit = bal.get("unit") or "units"
+    obs_at = bal.get("observed_at")
+
+    # For unmetered self-hosted hardware (e.g. spark), monetary balance is N/A.
+    if status == "not_applicable":
+        return {
+            "backend": backend,
+            "unit": unit,
+            "status": "not_applicable",
+            "monetary_balance": "not_applicable",
+            "source": bal.get("source", ""),
+            "freshness": bal.get("freshness", "live"),
+            "observed_at": _iso_ts(obs_at),
+            "supports": bal.get("supports", {}),
+            "devices": bal.get("devices", []),
+            "provider_remaining": None,
+            "provider_used": None,
+            "provider_total": None,
+            "billed_cost": None,
+            "local_used": 0.0,
+            "held_by_running": 0.0,
+            "pending_unbilled": 0.0,
+            "user_cap": None,
+            "user_cap_period": None,
+            "user_cap_left": None,
+            "provider_left": None,
+            "left": None,
+            "limiting_constraint": "not_applicable",
+            "running": running,
+            "error": bal.get("error"),
+        }
+
+    # Unbilled portion of active jobs not yet deducted from the provider's reading.
+    as_of = obs_at if status in ("known", "zero") else None
+    pending_unbilled = ledger.pending_reserved(conn, backend, rates, now=now, as_of=as_of)
+
+    cap = user_cap_of(cfg, backend)
+    cap_amount = cap[0] if cap else None
+    cap_period = cap[2] if cap else None
+    local_period = cap_period or cfg.get(backend, {}).get("cap_period") or "month"
+    local_used = ledger.spent(conn, backend, local_period, now=now)
+
+    provider_rem = bal.get("remaining")
+    provider_used = bal.get("used")
+    provider_total = bal.get("total")
+    billed_cost = bal.get("billed_cost")
+
+    # Separate constraints:
+    # 1) Provider balance constraint (when provider directly reports balance)
+    provider_left = None
+    if status == "zero":
+        provider_left = 0.0
+    elif status == "known" and provider_rem is not None:
+        provider_left = max(provider_rem - pending_unbilled, 0.0)
+
+    # 2) Explicit user spending cap constraint (only when explicitly configured)
+    # Use max(provider_used, local_used) + pending_unbilled so overlapping local
+    # and provider usage is never double-counted.
+    user_cap_left = None
+    if cap_amount is not None:
+        counted_used = max(provider_used or 0.0, local_used)
+        user_cap_left = max(cap_amount - counted_used - pending_unbilled, 0.0)
+
+    # Determine tighter applicable constraint
+    eff_left = None
+    limiting = None
+    if status == "zero":
+        eff_left = 0.0
+        limiting = "provider_expired" if bal.get("expired") else "provider_zero"
+    elif status == "known" and provider_left is not None:
+        if user_cap_left is not None and user_cap_left < provider_left:
+            eff_left = user_cap_left
+            limiting = "user_cap"
+        else:
+            eff_left = provider_left
+            limiting = "provider_balance"
+    elif status == "unsupported":
+        if user_cap_left is not None and not (billed_cost and billed_cost > 0):
+            eff_left = user_cap_left
+            limiting = "user_cap"
+        else:
+            eff_left = None
+            limiting = "provider_billed_overage" if (billed_cost and billed_cost > 0) else "provider_unsupported"
+    elif status == "stale":
+        eff_left = None
+        limiting = "provider_stale"
+    else:
+        eff_left = None
+        limiting = "provider_unknown"
+
+    return {
+        "backend": backend,
+        "unit": unit,
+        "status": status,
+        "source": bal.get("source", ""),
+        "freshness": bal.get("freshness", "unknown"),
+        "observed_at": _iso_ts(obs_at),
+        "supports": bal.get("supports", {}),
+        "provider_remaining": round(provider_rem, 2) if provider_rem is not None else None,
+        "provider_used": round(provider_used, 2) if provider_used is not None else None,
+        "provider_total": round(provider_total, 2) if provider_total is not None else None,
+        "billed_cost": round(billed_cost, 2) if billed_cost is not None else None,
+        "credits_applied": round(bal["credits_applied"], 2) if bal.get("credits_applied") is not None else None,
+        "usage_rate_per_hour": bal.get("usage_rate_per_hour"),
+        "active_assignments": bal.get("active_assignments"),
+        "resets_at": bal.get("resets_at"),
+        "expires_at": bal.get("expires_at"),
+        "expired": bool(bal.get("expired")),
+        "local_used": round(local_used, 2),
+        "held_by_running": round(full_held, 2),
+        "pending_unbilled": round(pending_unbilled, 2),
+        "user_cap": cap_amount,
+        "user_cap_period": cap_period,
+        "user_cap_left": round(user_cap_left, 2) if user_cap_left is not None else None,
+        "provider_left": round(provider_left, 2) if provider_left is not None else None,
+        "left": round(eff_left, 2) if eff_left is not None else None,
+        "limiting_constraint": limiting,
+        "running": running,
+        "error": bal.get("error"),
+    }
+
+
+def remaining(conn, cfg, backend, force=False, now=None):
+    """Effective remaining balance under the tighter applicable constraint,
+    or float('inf') for unmetered backends, or None if unverified."""
+    view = evaluate_budget(conn, cfg, backend, force=force, now=now)
+    if view["status"] == "not_applicable":
+        return float("inf")
+    return view["left"]
 
 
 def summarize_observations(conn, cfg, backend, account, gpu, now):
@@ -163,20 +384,11 @@ def _match_gpu(entry, wanted):
 
 
 def _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now):
-    """Return (eligible_list, skip_info) where eligible_list holds tuples of
-    (tier, gpu_entry, memory_state, freshness, evidence).
-
-    tier 0: live-verified fit or freshly observed >= req.vram_gb
-    tier 1: unknown VRAM (unobserved or only stale observations)
-    tier 2: only smaller variants freshly observed so far (still eligible because
-            larger variants may exist under the same provider GPU name)
-    """
     section = cfg[backend]
     rates = section.get("rate", {})
     account = discovery.get("account", "default")
     advertised = list(discovery.get("gpus", []))
 
-    # Also surface GPUs observed for this account that aren't in the static/help list.
     seen_names = {g["name"].lower() for g in advertised}
     for row in ledger.observations(conn, backend, account):
         if now - row["observed_at"] <= observation_ttl(cfg) and row["gpu"] not in seen_names:
@@ -238,7 +450,6 @@ def _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now):
             rate = rates.get(name)
         enriched = dict(entry, rate=rate)
 
-        # Live fixed-host memory (SSH host) is authoritative for this machine.
         if entry.get("vram_source") == "live":
             total_gb = entry.get("vram_gb")
             free_gb = entry.get("vram_free_gb")
@@ -262,7 +473,6 @@ def _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now):
             eligible.append((0, enriched, "verified", discovery.get("freshness", "live"), ev))
             continue
 
-        # Cloud / unverified-before-allocation GPU: never enforce a hardcoded ceiling.
         fresh_vrams = obs["fresh_vrams"]
         stale_vrams = obs["stale_vrams"]
         parts = [entry.get("evidence", "")]
@@ -291,7 +501,6 @@ def _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now):
         eligible.sort(key=lambda item: (item[0], item[1]["rate"] is None, item[1]["rate"] or 0.0))
         return eligible, None
 
-    # Prefer temporary capacity skips over permanent mismatches when multiple GPUs failed.
     for info in skip_reasons:
         if not info[2]:
             return [], info
@@ -302,7 +511,7 @@ PERMANENT = True     # the job as asked can never run here
 FOR_NOW = False      # it may fit later (busy, budget used up, host down, unknown pricing)
 
 
-def check_backend(conn, cfg, backend, req, now=None):
+def check_backend(conn, cfg, backend, req, now=None, refresh_balances=False):
     """Return (Choice, tier, None, detail) if the backend fits,
     else (None, None, reason, detail)."""
     now = now or time.time()
@@ -311,6 +520,7 @@ def check_backend(conn, cfg, backend, req, now=None):
         return None, None, "disabled in config", {
             "backend": backend, "category": "disabled", "reason": "disabled in config",
             "permanent": PERMANENT, "freshness": "live", "evidence": "enabled = false",
+            "constraint": "disabled",
         }
 
     max_hours = section.get("max_session_hours")
@@ -319,6 +529,7 @@ def check_backend(conn, cfg, backend, req, now=None):
         return None, None, reason, {
             "backend": backend, "category": "session_cap", "reason": reason,
             "permanent": PERMANENT, "freshness": "live", "evidence": f"max_session_hours = {max_hours}",
+            "constraint": "session_cap",
         }
 
     if backend == "spark":
@@ -328,6 +539,7 @@ def check_backend(conn, cfg, backend, req, now=None):
             return None, None, reason, {
                 "backend": backend, "category": "capacity", "reason": reason,
                 "permanent": FOR_NOW, "freshness": "live", "evidence": f"max_concurrent = {section['max_concurrent']}",
+                "constraint": "concurrency",
             }
 
     discovery = discover_backend(cfg, backend)
@@ -337,7 +549,7 @@ def check_backend(conn, cfg, backend, req, now=None):
         return None, None, discovery["error"], {
             "backend": backend, "category": kind, "reason": discovery["error"],
             "permanent": perm, "freshness": discovery.get("freshness", "unknown"),
-            "evidence": discovery.get("source", ""),
+            "evidence": discovery.get("source", ""), "constraint": kind,
         }
 
     eligible, skip_info = _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now)
@@ -345,88 +557,153 @@ def check_backend(conn, cfg, backend, req, now=None):
         cat, reason, perm, freshness, ev = skip_info
         return None, None, reason, {
             "backend": backend, "category": cat, "reason": reason,
-            "permanent": perm, "freshness": freshness, "evidence": ev,
+            "permanent": perm, "freshness": freshness, "evidence": ev, "constraint": cat,
         }
 
-    budget = budget_of(cfg, backend)
-    if budget is None:
+    bview = evaluate_budget(conn, cfg, backend, force=False, now=now,
+                            discovery=discovery, refresh_if_stale=refresh_balances)
+    bstatus = bview["status"]
+    unit = bview["unit"]
+    limiting = bview["limiting_constraint"]
+
+    # Unmetered / self-hosted backend
+    if bstatus == "not_applicable":
         tier, gpu_entry, mem_state, freshness, ev = eligible[0]
         choice = Choice(backend=backend, gpu=gpu_entry["name"], cost=0.0, unit="free",
                         provider_id=gpu_entry.get("provider_id", ""),
-                        pricing="free", memory=mem_state, freshness=freshness, evidence=ev)
+                        pricing="free", memory=mem_state, freshness=freshness,
+                        evidence=ev, constraint="not_applicable")
         return choice, tier, None, {
             "backend": backend, "category": "selected", "reason": "",
             "permanent": False, "freshness": freshness, "evidence": ev,
+            "constraint": "not_applicable",
         }
 
-    amount, unit, _period = budget
-    left = remaining(conn, cfg, backend)
-    may_spend = backend == "modal" and (req.allow_spend or section.get("allow_spend", False))
+    may_spend = (backend == "modal" or section.get("paid_overage", False)) and (
+        req.allow_spend or section.get("allow_spend", False)
+    )
+    eff_left = bview["left"]
+    user_cap = bview["user_cap"]
+    user_cap_left = bview["user_cap_left"]
+    prov_total = bview["provider_total"]
+
+    # Unverified / stale / unsupported provider balance (when not covered by explicit user cap or allow_spend)
+    if eff_left is None and not may_spend:
+        if limiting == "provider_billed_overage":
+            reason = (f"provider already reports billed usage ({bview['billed_cost']:.2f} {unit}); "
+                      "pass --allow-spend to authorize paid usage")
+        elif bstatus == "unsupported":
+            usage_note = f" (provider usage: {bview['provider_used']:.2f} {unit})" if bview["provider_used"] is not None else ""
+            reason = (f"provider does not expose remaining balance{usage_note}; "
+                      "set explicit spend_cap or pass --allow-spend")
+        elif bstatus == "stale":
+            reason = f"provider balance reading is stale ({bview['source']}); refresh required before dispatch"
+        else:
+            err_note = f": {bview['error']}" if bview.get("error") else ""
+            reason = f"provider balance unavailable ({bview['source']}{err_note}); cannot verify credits"
+        return None, None, reason, {
+            "backend": backend, "category": "budget_unverified", "reason": reason,
+            "permanent": FOR_NOW, "freshness": bview["freshness"],
+            "evidence": f"{bview['source']} status={bstatus}", "constraint": limiting,
+        }
 
     budget_skips = []
     for tier, gpu_entry, mem_state, freshness, ev in eligible:
         gpu = gpu_entry["name"]
         rate = gpu_entry.get("rate")
+
         if rate is None:
             if backend == "modal" and not may_spend:
                 budget_skips.append(("unknown_pricing",
                                      f"unknown pricing for {backend}/{gpu} (set rate in config or pass --allow-spend)",
-                                     FOR_NOW, freshness, ev))
+                                     FOR_NOW, freshness, ev, "unknown_pricing"))
                 continue
-            if left <= 0 and not may_spend:
-                budget_skips.append(("budget",
-                                     f"no budget left ({max(left, 0):.1f} of {amount} {unit})",
-                                     FOR_NOW, freshness, ev))
+            if eff_left is not None and eff_left <= 0 and not may_spend:
+                why = "provider credits expired" if bview["expired"] else f"{limiting}: 0 {unit} remaining"
+                budget_skips.append(("budget", why, FOR_NOW, bview["freshness"], ev, limiting))
                 continue
-            note = f"{ev}; pricing unknown (set {backend}.rate.{gpu} for cost estimates)"
+            note = f"{ev}; pricing unknown; balance={eff_left} {unit} ({limiting})"
             choice = Choice(backend=backend, gpu=gpu, cost=None,
-                            unit=unit + (" (PAID, rate unknown)" if may_spend and left <= 0 else " (rate unknown)"),
+                            unit=unit + (" (PAID, rate unknown)" if may_spend and (eff_left is None or eff_left <= 0) else " (rate unknown)"),
                             provider_id=gpu_entry.get("provider_id", ""),
-                            pricing="unknown", memory=mem_state, freshness=freshness, evidence=note)
+                            pricing="unknown", memory=mem_state, freshness=freshness,
+                            evidence=note, constraint=limiting)
             return choice, tier, None, {
                 "backend": backend, "category": "selected", "reason": "",
-                "permanent": False, "freshness": freshness, "evidence": note,
+                "permanent": False, "freshness": freshness, "evidence": note, "constraint": limiting,
             }
 
         cost = req.hours * rate
-        if cost > left and may_spend:
-            choice = Choice(backend=backend, gpu=gpu, cost=cost, unit=unit + " (PAID beyond credit)",
+
+        # Check explicit user cap first if it would be exceeded (even with allow_spend if user explicitly capped it).
+        if user_cap is not None and user_cap_left is not None:
+            if cost > user_cap:
+                budget_skips.append(("budget",
+                                     f"user cap: needs {cost:.2f} {unit}, exceeds explicit spend_cap of {user_cap:.2f} {unit}",
+                                     PERMANENT, bview["freshness"], ev, "user_cap"))
+                continue
+            if cost > user_cap_left and not (may_spend and limiting != "user_cap"):
+                if cost > user_cap_left:
+                    budget_skips.append(("budget",
+                                         f"user cap: needs {cost:.2f} {unit}, only {user_cap_left:.2f} of {user_cap:.2f} {unit} left",
+                                         FOR_NOW, bview["freshness"], ev, "user_cap"))
+                    continue
+
+        # Check provider balance constraint (if verified or expired/zero)
+        if eff_left is None and may_spend:
+            note = f"{ev}; paid overage authorized (--allow-spend)"
+            choice = Choice(backend=backend, gpu=gpu, cost=cost, unit=unit + " (PAID)",
                             provider_id=gpu_entry.get("provider_id", ""),
-                            pricing="estimated", memory=mem_state, freshness=freshness, evidence=ev)
+                            pricing="estimated", memory=mem_state, freshness=freshness,
+                            evidence=note, constraint="allow_spend")
             return choice, tier, None, {
                 "backend": backend, "category": "selected", "reason": "",
-                "permanent": False, "freshness": freshness, "evidence": ev,
+                "permanent": False, "freshness": freshness, "evidence": note, "constraint": "allow_spend",
             }
-        if cost > amount:
-            budget_skips.append(("budget",
-                                 f"needs {cost:.1f} {unit}, more than the whole budget of {amount}",
-                                 PERMANENT, freshness, ev))
+
+        if eff_left is not None and cost > eff_left:
+            if may_spend:
+                note = f"{ev}; exceeds {limiting} ({eff_left:.2f} {unit} left), PAID authorized"
+                choice = Choice(backend=backend, gpu=gpu, cost=cost, unit=unit + " (PAID beyond credit)",
+                                provider_id=gpu_entry.get("provider_id", ""),
+                                pricing="estimated", memory=mem_state, freshness=freshness,
+                                evidence=note, constraint="allow_spend")
+                return choice, tier, None, {
+                    "backend": backend, "category": "selected", "reason": "",
+                    "permanent": False, "freshness": freshness, "evidence": note, "constraint": "allow_spend",
+                }
+            if bview["expired"]:
+                why = f"provider credits expired at {bview['expires_at']}"
+                budget_skips.append(("budget", why, FOR_NOW, bview["freshness"], ev, "provider_expired"))
+            elif prov_total is not None and cost > prov_total:
+                why = f"provider quota: needs {cost:.2f} {unit}, exceeds total quota of {prov_total:.2f} {unit}"
+                budget_skips.append(("budget", why, PERMANENT, bview["freshness"], ev, "provider_total"))
+            else:
+                why = f"{limiting}: needs {cost:.2f} {unit}, only {eff_left:.2f} {unit} left"
+                budget_skips.append(("budget", why, FOR_NOW, bview["freshness"], ev, limiting))
             continue
-        if cost > left:
-            budget_skips.append(("budget",
-                                 f"needs {cost:.1f} {unit}, only {max(left, 0):.1f} of {amount} left",
-                                 FOR_NOW, freshness, ev))
-            continue
+
+        note = f"{ev}; {limiting}: {eff_left:.2f} {unit} available ({bview['freshness']})"
         choice = Choice(backend=backend, gpu=gpu, cost=cost, unit=unit,
                         provider_id=gpu_entry.get("provider_id", ""),
-                        pricing="estimated", memory=mem_state, freshness=freshness, evidence=ev)
+                        pricing="estimated", memory=mem_state, freshness=freshness,
+                        evidence=note, constraint=limiting)
         return choice, tier, None, {
             "backend": backend, "category": "selected", "reason": "",
-            "permanent": False, "freshness": freshness, "evidence": ev,
+            "permanent": False, "freshness": freshness, "evidence": note, "constraint": limiting,
         }
 
-    # All eligible GPUs were blocked by budget or unknown pricing.
     for info in budget_skips:
         if not info[2]:
-            cat, reason, perm, freshness, ev = info
+            cat, reason, perm, freshness, ev, cons = info
             return None, None, reason, {
                 "backend": backend, "category": cat, "reason": reason,
-                "permanent": perm, "freshness": freshness, "evidence": ev,
+                "permanent": perm, "freshness": freshness, "evidence": ev, "constraint": cons,
             }
-    cat, reason, perm, freshness, ev = budget_skips[0]
+    cat, reason, perm, freshness, ev, cons = budget_skips[0]
     return None, None, reason, {
         "backend": backend, "category": cat, "reason": reason,
-        "permanent": perm, "freshness": freshness, "evidence": ev,
+        "permanent": perm, "freshness": freshness, "evidence": ev, "constraint": cons,
     }
 
 
@@ -434,7 +711,7 @@ def candidates(cfg, req):
     return [req.backend] if req.backend else list(cfg["order"])
 
 
-def plan(conn, cfg, req, now=None):
+def plan(conn, cfg, req, now=None, refresh_balances=False):
     """Read-only routing plan. Never provisions any backend resource."""
     now = now or time.time()
     result = Plan(choice=None)
@@ -446,22 +723,24 @@ def plan(conn, cfg, req, now=None):
             result.skipped.append((backend, reason))
             result.impossible.append(backend)
             result.details.append({"backend": backend, "category": "cooldown", "reason": reason,
-                                   "permanent": PERMANENT, "freshness": "live", "evidence": ""})
+                                   "permanent": PERMANENT, "freshness": "live", "evidence": "",
+                                   "constraint": "retry_cap"})
             continue
         if req.wait.get(backend, 0) > 0:
             reason = f"refused this job; retry in {req.wait[backend] / 60:.0f} min"
             result.skipped.append((backend, reason))
             result.details.append({"backend": backend, "category": "cooldown", "reason": reason,
-                                   "permanent": FOR_NOW, "freshness": "live", "evidence": ""})
+                                   "permanent": FOR_NOW, "freshness": "live", "evidence": "",
+                                   "constraint": "cooldown"})
             continue
-        choice, tier, reason, detail = check_backend(conn, cfg, backend, req, now=now)
+        choice, tier, reason, detail = check_backend(
+            conn, cfg, backend, req, now=now, refresh_balances=refresh_balances
+        )
         if choice is not None:
             if tier in (0, 1):
                 result.choice = choice
                 result.details.append(detail)
                 return result
-            # tier == 2: freshly observed only smaller variants so far; keep as
-            # fallback in case no later backend has a verified/unobserved match.
             if fallback is None:
                 fallback = (choice, detail)
             else:
@@ -483,19 +762,14 @@ def hopeless(cfg, req, result):
     return result.choice is None and set(candidates(cfg, req)) <= set(result.impossible)
 
 
-def budget_rows(conn, cfg):
-    """One dict per backend: budget, used, held by running jobs, left."""
+def budget_rows(conn, cfg, force=False, now=None):
+    """One structured budget dict per backend in cfg['order'], reading directly
+    from each provider and keeping provider balance, usage, local spend,
+    reservations, and explicit user caps separate."""
+    now = now or time.time()
     rows = []
     for backend in cfg["order"]:
-        budget = budget_of(cfg, backend)
-        running = len(ledger.running_jobs(conn, backend))
-        if budget is None:
-            rows.append({"backend": backend, "budget": "unlimited", "running": running})
+        if not cfg.get(backend, {}).get("enabled", True):
             continue
-        amount, unit, period = budget
-        used = ledger.spent(conn, backend, period)
-        held = ledger.reserved(conn, backend, cfg[backend].get("rate", {}))
-        rows.append({"backend": backend, "unit": unit, "period": period, "budget": amount,
-                     "used": round(used, 2), "held_by_running": round(held, 2),
-                     "left": round(amount - used - held, 2), "running": running})
+        rows.append(evaluate_budget(conn, cfg, backend, force=force, now=now))
     return rows

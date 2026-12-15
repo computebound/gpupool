@@ -1,9 +1,10 @@
-"""Load gpupool settings: budgets, rates, and backend options.
+"""Load gpupool settings: backend options, optional explicit spending caps,
+and daemon settings.
 
 Settings live in ~/.config/gpupool/config.toml. Anything missing there
-falls back to DEFAULTS below. GPU inventories and VRAM ceilings are
-discovered from providers rather than hardcoded as routing authorities.
-Rates are rough public estimates; edit them in your config for your account.
+falls back to DEFAULTS below. Provider GPU inventories, VRAM ceilings,
+balances, and quotas are read directly from providers rather than hardcoded
+as implicit allowances.
 """
 
 import copy
@@ -30,6 +31,7 @@ DEFAULTS = {
         "dashboard_public": False,    # set true to serve GET / without auth even when token is set
         "max_bundle_mb": 100,         # max decoded workdir tarball size accepted on POST /api/jobs
         "observation_ttl_seconds": 86400,  # expire cached provider/device observations after 24 h
+        "balance_ttl_seconds": 120,        # refresh cached provider balances after 2 min
         "ntfy_url": "",               # e.g. https://ntfy.sh/<your-topic> for phone pushes
         "interval": 15,               # seconds between scheduler ticks
         "lost_after_minutes": 180,    # a running job whose backend stays unreachable this long is failed
@@ -58,8 +60,8 @@ DEFAULTS = {
     "kaggle": {
         "enabled": True,
         "username": "",               # read from ~/.kaggle/kaggle.json if empty
-        "budget_hours": 30.0,         # per period
-        "period": "week",
+        "spend_cap": None,            # optional explicit user cap (hours); None = use live provider quota
+        "cap_period": "week",         # period for explicit spend_cap only
         "max_session_hours": 12.0,
         "gpus": {},                   # optional overrides; discovered via `kaggle kernels push --help`
         "accelerator": {},            # optional custom alias -> Kaggle accelerator ID
@@ -69,8 +71,8 @@ DEFAULTS = {
     "colab": {
         "enabled": True,
         "account": "",                # optional label to scope observations across Google accounts
-        "budget_units": 200.0,        # monthly compute units
-        "period": "month",
+        "spend_cap": None,            # optional explicit user cap (units); None = use live `colab usage` balance
+        "cap_period": "month",        # period for explicit spend_cap only
         "max_session_hours": 12.0,
         "gpus": {},                   # optional overrides; discovered via `colab new --help`
         "rate": {"t4": 1.8, "l4": 4.8, "a100": 11.8, "h100": 18.0},
@@ -79,14 +81,13 @@ DEFAULTS = {
     "modal": {
         "enabled": True,
         "profile": "",                # optional Modal profile name to scope observations
-        "budget_dollars": 30.0,       # Starter plan credit / month
-        "period": "month",
-        "allow_spend": False,         # never go past the free credit unless true
+        "spend_cap": None,            # optional explicit user cap ($); None = require verified credit or allow_spend
+        "cap_period": "month",        # period for explicit spend_cap only
+        "allow_spend": False,         # never allow unverified/paid overages unless true
         "max_session_hours": 24.0,
-        "gpus": {},                   # optional overrides; any Modal GPU spec works dynamically
+        "gpus": {},                   # optional overrides; discovered via `modal billing rates --json` + dynamic
         "modal_gpu": {},              # optional custom alias -> Modal GPU string (e.g. a100 = "A100-80GB")
-        "rate": {"t4": 0.59, "l4": 0.80, "a10": 1.10, "l40s": 1.95,
-                 "a100": 2.50, "h100": 3.95},
+        "rate": {},                   # optional overrides; live rates read from `modal billing rates --json`
         "volume": "gpupool-outputs",
     },
 }
@@ -112,13 +113,27 @@ def load_config(path=None):
     return merge(DEFAULTS, user)
 
 
+def user_cap_of(cfg, backend):
+    """Return explicit user-configured cap (amount, unit, period) or None.
+
+    No implicit default allowances exist in DEFAULTS; a cap is returned only
+    when the user explicitly configured `spend_cap` (or legacy `budget_*`)
+    for that backend.
+    """
+    section = cfg.get(backend, {})
+    unit_map = {"kaggle": "hours", "colab": "units", "modal": "dollars"}
+    legacy_key = {"kaggle": "budget_hours", "colab": "budget_units", "modal": "budget_dollars"}
+    unit = section.get("unit") or unit_map.get(backend)
+    period = section.get("cap_period") or section.get("period") or "month"
+
+    cap = section.get("spend_cap")
+    if cap is None and backend in legacy_key:
+        cap = section.get(legacy_key[backend])
+    if cap is None:
+        return None
+    return float(cap), unit or "units", period
+
+
 def budget_of(cfg, backend):
-    """Return (amount, unit, period) for a backend, or None if unlimited."""
-    section = cfg[backend]
-    if backend == "kaggle":
-        return section["budget_hours"], "hours", section["period"]
-    if backend == "colab":
-        return section["budget_units"], "units", section["period"]
-    if backend == "modal":
-        return section["budget_dollars"], "dollars", section["period"]
-    return None
+    """Backward-compatible alias for explicit user_cap_of()."""
+    return user_cap_of(cfg, backend)
