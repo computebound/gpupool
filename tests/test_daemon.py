@@ -201,6 +201,20 @@ def test_submit_timeout_after_accept_is_not_sent_twice(env):
     assert all(not f.submitted for name, f in fakes.items() if name != "kaggle")
 
 
+def test_no_capacity_requeues_without_charge(env):
+    cfg, conn, fakes, _ = env
+    job_id = queue(conn, backend="", vram=30)          # too big for kaggle: colab first
+    cfg["spark"]["enabled"] = False
+    scheduler.tick(cfg, conn)
+    assert ledger.get_job(conn, job_id)["backend"] == "colab"
+    fakes["colab"].finished[job_id] = "refused"        # Colab had no GPU free
+    scheduler.tick(cfg, conn)
+    job = ledger.get_job(conn, job_id)
+    assert job["status"] == "running" and job["backend"] == "modal"
+    assert job["cost"] == 0
+    assert ledger.spent(conn, "colab", "month") == 0
+
+
 def test_claim_fails_if_job_was_taken(env):
     _cfg, conn, _fakes, _ = env
     job_id = queue(conn)

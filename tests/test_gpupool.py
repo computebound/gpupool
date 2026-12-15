@@ -190,3 +190,9 @@ def test_kaggle_missing_kernel(monkeypatch):
         raise common.BackendError("Cannot access kernel 'x/gpupool-1' (Permission 'kernels.get' was denied)")
     monkeypatch.setattr(kaggle, "run", refuse)
     assert kaggle.status({}, {"remote_ref": "x/gpupool-1"}) == "missing"
+
+
+def test_driver_refused_exit_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    (common.job_dir("j3") / "driver.exit").write_text(f"{common.EXIT_REFUSED}\n")
+    assert common.driver_status("j3") == "refused"

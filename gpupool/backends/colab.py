@@ -10,8 +10,8 @@ Spends Colab compute units. Check the real balance with `colab usage`.
 import sys
 import tarfile
 
-from .common import (BackendError, driver_ended_at, driver_log, driver_status, job_dir, kill_driver,
-                     load_spec, make_bundle, run, runner_source, save_spec, spawn_driver)
+from .common import (EXIT_REFUSED, BackendError, driver_ended_at, driver_log, driver_status, job_dir,
+                     kill_driver, load_spec, make_bundle, run, runner_source, save_spec, spawn_driver)
 
 
 GPU_FLAG = {"t4": "T4", "l4": "L4", "a100": "A100", "h100": "H100", "g4": "G4"}
@@ -52,7 +52,13 @@ def drive(job_id):
     (folder / "runner.py").write_text(runner)
 
     print(f"[gpupool] starting Colab session {session} on {spec['gpu']}", flush=True)
-    run(["colab", "new", "-s", session, "--gpu", GPU_FLAG[spec["gpu"]]], capture=False, timeout=None)
+    try:
+        run(["colab", "new", "-s", session, "--gpu", GPU_FLAG[spec["gpu"]]], capture=False, timeout=None)
+    except BackendError:
+        # no capacity or no quota: no session, nothing ran, nothing spent
+        print(f"[gpupool] Colab would not allocate {spec['gpu']}; returning the job to the queue", flush=True)
+        run(["colab", "stop", "-s", session], check=False, capture=False, timeout=120)
+        return EXIT_REFUSED
     exit_code = 1
     try:
         run(["colab", "upload", "-s", session, str(folder / "bundle.tar.gz"), REMOTE_BUNDLE],

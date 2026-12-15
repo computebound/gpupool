@@ -195,12 +195,19 @@ def driver_pid(job_id):
     return int(parts[0])
 
 
+# A driver exits with this code when the backend would not give it a machine
+# (no capacity, quota): nothing ran, so the job should go back in the queue.
+EXIT_REFUSED = 75
+
+
 def driver_status(job_id):
-    """running | done | failed | lost | missing (never started)"""
+    """running | done | failed | refused | lost | missing (never started)"""
     folder = job_dir(job_id)
     exit_file = folder / "driver.exit"
     if exit_file.exists():
         code = exit_file.read_text().strip()
+        if code == str(EXIT_REFUSED):
+            return "refused"
         return "done" if code == "0" else "failed"
     if not (folder / "driver.pid").exists():
         return "missing"

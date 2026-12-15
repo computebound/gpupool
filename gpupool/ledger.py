@@ -156,10 +156,10 @@ def mark_running(conn, job_id, remote_ref):
 
 
 def requeue(conn, job_id):
-    """Put a job that a backend refused back in the queue."""
+    """Put a job that a backend refused back in the queue, uncharged."""
     conn.execute(
         "UPDATE jobs SET status = 'queued', backend = '', gpu = '', remote_ref = NULL,"
-        " started_at = NULL WHERE id = ? AND status = 'dispatching'",
+        " started_at = NULL WHERE id = ? AND status IN ('dispatching', 'running')",
         (job_id,),
     )
     conn.commit()

@@ -174,6 +174,12 @@ def refresh_one(cfg, conn, job):
         record(conn, job["id"], "reachable", f"{job['backend']} answers again")
     ledger.mark_seen(conn, job["id"])
 
+    if state == "refused":
+        # the backend would not give it a machine (no capacity): nothing ran
+        back_to_queue(cfg, conn, job, "no machine available; trying elsewhere")
+        WAKE.set()
+        return
+
     if job["status"] == "dispatching":
         # Left over from a submit that timed out or a crash during a submit.
         if state == "missing":
