@@ -4,9 +4,13 @@ Server and token come from GPUPOOL_SERVER / GPUPOOL_TOKEN, else from the
 [client] section of the config. No server configured = local mode.
 """
 
+import getpass
 import io
 import json
 import os
+import socket
+import subprocess
+import sys
 import tarfile
 import urllib.error
 import urllib.parse
@@ -28,9 +32,25 @@ def token(cfg):
     return os.environ.get("GPUPOOL_TOKEN") or cfg["client"]["token"]
 
 
+def parent_name():
+    """Name of the program that ran us (zsh, claude, codex, ...)."""
+    try:
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(os.getppid())], capture_output=True,
+                             text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "?"
+    return os.path.basename(out) or "?"
+
+
+def identity():
+    """Who is calling, for the daemon's event log: user@host via program."""
+    program = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "python"
+    return f"{getpass.getuser()}@{socket.gethostname()} {program} via {parent_name()}"
+
+
 def call(cfg, method, path, body=None, raw=False):
     url = server_url(cfg).rstrip("/") + path
-    headers = {}
+    headers = {"X-Gpupool-Client": identity()}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -96,3 +116,24 @@ def cancel(cfg, job_id):
 
 def adjust(cfg, backend, amount, note=""):
     return call(cfg, "POST", "/api/adjust", {"backend": backend, "amount": amount, "note": note})
+
+
+def events(cfg, job_id="", limit=100):
+    query = urllib.parse.urlencode({"job": job_id, "limit": int(limit)})
+    return call(cfg, "GET", f"/api/events?{query}")
+
+
+def retry(cfg, job_id):
+    return call(cfg, "POST", f"/api/jobs/{urllib.parse.quote(job_id)}/retry")
+
+
+def health(cfg):
+    """The daemon's /healthz report. A 503 still carries the report."""
+    url = server_url(cfg).rstrip("/") + "/healthz"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as err:
+        return json.loads(err.read() or b'{"ok": false}')
+    except urllib.error.URLError as err:
+        raise ClientError(f"cannot reach gpupoold at {server_url(cfg)}: {err.reason}") from None

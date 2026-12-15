@@ -29,6 +29,8 @@ DEFAULTS = {
         "token": "",                  # if set, clients must send it as a bearer token
         "ntfy_url": "",               # e.g. https://ntfy.sh/<your-topic> for phone pushes
         "interval": 15,               # seconds between scheduler ticks
+        "lost_after_minutes": 180,    # a running job whose backend stays unreachable this long is failed
+        "log_file": "~/Library/Logs/gpupoold.log",   # rotated at 5 MB, 5 files kept
     },
 
     # where the CLI and MCP server send requests. Empty = run locally, no daemon.
@@ -45,6 +47,8 @@ DEFAULTS = {
         "python": "python3",
         "max_concurrent": 1,
         "gpus": {"gb10": 120},        # usable unified memory in GB
+        "check_memory": True,         # ask the Spark how much memory is free before sending a job
+        "reserve_gb": 4,              # keep this much free for the OS
     },
 
     "kaggle": {

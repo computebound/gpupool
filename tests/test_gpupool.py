@@ -132,3 +132,61 @@ def test_spark_run_script_records_exit_code(tmp_path):
     subprocess.run(["bash", str(tmp_path / "run.sh")])
     assert (tmp_path / "exit_code").read_text().strip() == "4"
     assert (tmp_path / "outputs").is_dir()
+
+
+def test_command_timeout_is_an_error():
+    with pytest.raises(common.BackendError, match="timed out"):
+        common.run(["sleep", "5"], timeout=0.5)
+
+
+def test_missing_command_is_an_error():
+    with pytest.raises(common.BackendError, match="not found"):
+        common.run(["no-such-gpupool-command"])
+
+
+def test_driver_from_before_a_reboot_is_lost(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    folder = common.job_dir("j1")
+    import os
+    (folder / "driver.pid").write_text(f"{os.getpid()} some-older-boot")
+    assert common.driver_status("j1") == "lost"
+    (folder / "driver.pid").write_text(f"{os.getpid()} {common.boot_id()}")
+    assert common.driver_status("j1") == "running"
+
+
+def test_ledger_backup_keeps_one_per_day(tmp_path, conn):
+    first = ledger.backup(conn, tmp_path / "b")
+    assert first and first.exists()
+    assert ledger.backup(conn, tmp_path / "b") is None
+
+
+def test_streaming_runner_passes_output_and_exit_code(tmp_path):
+    """Inside Colab the runner must print the script's output itself."""
+    bundle = tmp_path / "bundle.tar.gz"
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "job.py").write_text("import sys\nprint('hello from job')\nsys.exit(3)\n")
+    bundle.write_bytes(common.make_bundle(work))
+    source = common.runner_source(str(tmp_path / "src"), str(tmp_path / "out"), "job.py", [], [],
+                                  bundle_path=str(bundle), exit_with_code=False, stream_output=True)
+    runner = tmp_path / "runner.py"
+    runner.write_text(source)
+    out = subprocess.run([sys.executable, str(runner)], capture_output=True, text=True).stdout
+    assert "hello from job" in out
+    assert "GPUPOOL_EXIT=3" in out
+
+
+def test_unknown_boot_id_trusts_the_pid(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(common, "boot_id", lambda: None)
+    (common.job_dir("j2") / "driver.pid").write_text(f"{os.getpid()} some-boot")
+    assert common.driver_status("j2") == "running"
+    assert common.driver_status("never-started") == "missing"
+
+
+def test_kaggle_missing_kernel(monkeypatch):
+    def refuse(cmd, **kw):
+        raise common.BackendError("Cannot access kernel 'x/gpupool-1' (Permission 'kernels.get' was denied)")
+    monkeypatch.setattr(kaggle, "run", refuse)
+    assert kaggle.status({}, {"remote_ref": "x/gpupool-1"}) == "missing"

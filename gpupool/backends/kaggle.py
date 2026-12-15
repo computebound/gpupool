@@ -33,6 +33,10 @@ def kernel_slug(cfg, job_id):
     return f"{username(cfg)}/gpupool-{job_id}"
 
 
+def remote_ref(cfg, job_id):
+    return kernel_slug(cfg, job_id)
+
+
 def metadata(cfg, job_id):
     return {
         "id": kernel_slug(cfg, job_id),
@@ -65,7 +69,7 @@ def submit(cfg, job_id, gpu, workdir, script, args, pip, hours):
     (stage / "kernel-metadata.json").write_text(json.dumps(metadata(cfg, job_id), indent=2))
 
     accelerator = cfg["kaggle"]["accelerator"][gpu]
-    run(["kaggle", "kernels", "push", "-p", str(stage), "--accelerator", accelerator])
+    run(["kaggle", "kernels", "push", "-p", str(stage), "--accelerator", accelerator], timeout=600)
     return kernel_slug(cfg, job_id)
 
 
@@ -81,12 +85,18 @@ def parse_status(text):
 
 
 def status(cfg, job):
-    return parse_status(run(["kaggle", "kernels", "status", job["remote_ref"]]))
+    try:
+        out = run(["kaggle", "kernels", "status", job["remote_ref"]])
+    except BackendError as err:
+        if "Cannot access kernel" in str(err) or "404" in str(err):
+            return "missing"
+        raise
+    return parse_status(out)
 
 
 def fetch(cfg, job, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    run(["kaggle", "kernels", "output", job["remote_ref"], "-p", str(dest), "-o"])
+    run(["kaggle", "kernels", "output", job["remote_ref"], "-p", str(dest), "-o"], timeout=1800)
     return dest
 
 

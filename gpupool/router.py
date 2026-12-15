@@ -6,10 +6,42 @@ order and returns the first that fits, plus the reasons it skipped the
 others. Agents should read those reasons; they explain the choice.
 """
 
+import time
 from dataclasses import dataclass, field
 
 from . import ledger
+from .backends import BackendError, spark
 from .config import budget_of
+
+
+# A backend that refuses a submit is retried after a pause that doubles each
+# time (2, 4 min), and dropped for the job after MAX_SUBMIT_FAILURES refusals.
+MAX_SUBMIT_FAILURES = 3
+RETRY_BASE_SECONDS = 120
+
+
+def record_failure(spec, backend, now=None):
+    """Note in the job's spec that `backend` refused it."""
+    now = now or time.time()
+    failures = spec.setdefault("failures", {})
+    entry = failures.get(backend, {"count": 0, "until": 0})
+    entry["count"] += 1
+    entry["until"] = now + RETRY_BASE_SECONDS * 2 ** (entry["count"] - 1)
+    failures[backend] = entry
+    return entry
+
+
+def given_up(spec, backend):
+    """True if this job will not be tried on `backend` again."""
+    if backend in spec.get("exclude", []):         # older specs
+        return True
+    return spec.get("failures", {}).get(backend, {}).get("count", 0) >= MAX_SUBMIT_FAILURES
+
+
+def cooling(spec, backend, now=None):
+    """Seconds until `backend` may be retried for this job, or 0."""
+    until = spec.get("failures", {}).get(backend, {}).get("until", 0)
+    return max(0, until - (now or time.time()))
 
 
 @dataclass
@@ -19,7 +51,8 @@ class Request:
     gpu: str = ""          # e.g. "a100"; empty = any GPU with enough memory
     backend: str = ""      # force one backend
     allow_spend: bool = False
-    exclude: list = field(default_factory=list)   # backends already tried and failed
+    exclude: list = field(default_factory=list)   # backends given up on for this job
+    wait: dict = field(default_factory=dict)      # backend -> seconds until it may be retried
 
 
 @dataclass
@@ -34,6 +67,10 @@ class Choice:
 class Plan:
     choice: Choice | None
     skipped: list = field(default_factory=list)   # (backend, reason)
+    # backends that can never take this job as asked (too much memory, too
+    # long, over the whole budget). If every backend is in here, the job fails
+    # at once instead of waiting forever.
+    impossible: list = field(default_factory=list)
 
 
 def remaining(conn, cfg, backend):
@@ -61,53 +98,80 @@ def gpu_candidates(section, req):
     return names
 
 
+PERMANENT = True     # the job as asked can never run here
+FOR_NOW = False      # it may fit later (busy, budget used up, host down)
+
+
 def check_backend(conn, cfg, backend, req):
-    """Return (Choice, None) if the backend fits, else (None, reason)."""
+    """Return (Choice, None, _) if the backend fits, else (None, reason, permanent)."""
     section = cfg[backend]
     if not section.get("enabled", True):
-        return None, "disabled in config"
+        return None, "disabled in config", PERMANENT
 
     max_hours = section.get("max_session_hours")
     if max_hours and req.hours > max_hours:
-        return None, f"job needs {req.hours}h, sessions cap at {max_hours}h"
+        return None, f"job needs {req.hours}h, sessions cap at {max_hours}h", PERMANENT
 
     gpus = gpu_candidates(section, req)
     if not gpus:
         wanted = req.gpu or f">= {req.vram_gb} GB"
-        return None, f"no GPU matching {wanted} (has {', '.join(section['gpus'])})"
+        return None, f"no GPU matching {wanted} (has {', '.join(section['gpus'])})", PERMANENT
 
     if backend == "spark":
         busy = len(ledger.running_jobs(conn, "spark"))
         if busy >= section["max_concurrent"]:
-            return None, f"busy: {busy} job(s) running"
-        return Choice("spark", gpus[0], 0.0, "free"), None
+            return None, f"busy: {busy} job(s) running", FOR_NOW
+        if section.get("check_memory", True):
+            try:
+                free = spark.available_gb(cfg) - section.get("reserve_gb", 4)
+            except BackendError as err:
+                return None, str(err), FOR_NOW
+            if req.vram_gb > free:
+                return None, f"only {max(free, 0):.0f} GB free now (other work on the Spark)", FOR_NOW
+        return Choice("spark", gpus[0], 0.0, "free"), None, None
 
     amount, unit, _period = budget_of(cfg, backend)
     left = remaining(conn, cfg, backend)
     gpu = gpus[0]
     cost = req.hours * section["rate"][gpu]
 
-    over_budget = cost > left
-    if over_budget and backend == "modal" and (req.allow_spend or section["allow_spend"]):
-        return Choice(backend, gpu, cost, unit + " (PAID beyond credit)"), None
-    if over_budget:
-        return None, f"needs {cost:.1f} {unit}, only {max(left, 0):.1f} of {amount} left"
-    return Choice(backend, gpu, cost, unit), None
+    may_spend = backend == "modal" and (req.allow_spend or section["allow_spend"])
+    if cost > left and may_spend:
+        return Choice(backend, gpu, cost, unit + " (PAID beyond credit)"), None, None
+    if cost > amount:
+        return None, f"needs {cost:.1f} {unit}, more than the whole budget of {amount}", PERMANENT
+    if cost > left:
+        return None, f"needs {cost:.1f} {unit}, only {max(left, 0):.1f} of {amount} left", FOR_NOW
+    return Choice(backend, gpu, cost, unit), None, None
+
+
+def candidates(cfg, req):
+    return [req.backend] if req.backend else list(cfg["order"])
 
 
 def plan(conn, cfg, req):
-    order = [req.backend] if req.backend else cfg["order"]
     result = Plan(choice=None)
-    for backend in order:
+    for backend in candidates(cfg, req):
         if backend in req.exclude:
-            result.skipped.append((backend, "already failed for this job"))
+            result.skipped.append((backend, f"refused this job {MAX_SUBMIT_FAILURES} times"))
+            result.impossible.append(backend)
             continue
-        choice, reason = check_backend(conn, cfg, backend, req)
+        if req.wait.get(backend, 0) > 0:
+            result.skipped.append((backend, f"refused this job; retry in {req.wait[backend] / 60:.0f} min"))
+            continue
+        choice, reason, permanent = check_backend(conn, cfg, backend, req)
         if choice:
             result.choice = choice
             return result
         result.skipped.append((backend, reason))
+        if permanent:
+            result.impossible.append(backend)
     return result
+
+
+def hopeless(cfg, req, result):
+    """True if no backend can ever take this job."""
+    return result.choice is None and set(candidates(cfg, req)) <= set(result.impossible)
 
 
 def budget_rows(conn, cfg):

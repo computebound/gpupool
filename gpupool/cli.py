@@ -8,6 +8,7 @@ Two modes:
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from dataclasses import asdict
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from . import client, ledger, router
 from .backends import BACKENDS, BackendError
+from .backends.common import run as run_command
 from .config import CONFIG_PATH, load_config
 
 
@@ -40,7 +42,7 @@ def job_to_dict(job):
 def job_line(row):
     where = f"{row['backend']}/{row['gpu']}" if row.get("backend") else "-"
     line = f"{row['id']}  {row['status']:9} {where:12} cost {row.get('cost') or 0:6.2f}  {row['script']}"
-    if row.get("error") and row["status"] in ("queued", "failed"):
+    if row.get("error") and row["status"] in ("queued", "running", "failed"):
         line += f"\n    {row['error']}"
     return line
 
@@ -65,27 +67,94 @@ def cmd_init(args, cfg):
     return 0
 
 
+def kaggle_credentials():
+    """Kaggle accepts kaggle.json, the newer access_token file, or environment variables."""
+    folder = Path(os.environ.get("KAGGLE_CONFIG_DIR", "~/.kaggle")).expanduser()
+    for name in ("kaggle.json", "access_token"):
+        if (folder / name).exists():
+            return f"ok ({folder / name})"
+    if os.environ.get("KAGGLE_API_TOKEN") or (os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY")):
+        return "ok (environment)"
+    return f"MISSING: create a token at kaggle.com/settings and save it in {folder}"
+
+
+def check_colab():
+    """`colab sessions` asks for a login on stdin when there is none; stdin is closed here."""
+    try:
+        out = run_command(["colab", "sessions"], timeout=60)
+    except BackendError as err:
+        text = str(err)
+        if "authorize" in text or "authorization" in text:
+            return "NOT LOGGED IN: run `colab sessions` once in a terminal and follow the link"
+        return f"FAILED: {text.splitlines()[0]}"
+    return "ok" if out is not None else "FAILED"
+
+
 def cmd_doctor(args, cfg):
     checks = []
     for tool in ("ssh", "rsync", "kaggle", "colab", "modal"):
-        checks.append((tool, "ok" if shutil.which(tool) else "MISSING"))
-    kaggle_creds = Path("~/.kaggle/kaggle.json").expanduser().exists()
-    checks.append(("kaggle credentials", "ok" if kaggle_creds else "MISSING ~/.kaggle/kaggle.json"))
-    modal_creds = Path("~/.modal.toml").expanduser().exists()
+        checks.append((tool, "ok" if shutil.which(tool) else "MISSING (not on PATH)"))
+    checks.append(("kaggle credentials", kaggle_credentials()))
+    if shutil.which("colab"):
+        checks.append(("colab login", check_colab()))
+    modal_creds = Path("~/.modal.toml").expanduser().exists() or os.environ.get("MODAL_TOKEN_ID")
     checks.append(("modal token", "ok" if modal_creds else "MISSING: run `modal setup`"))
     try:
-        BACKENDS["spark"].ssh(cfg, "nvidia-smi --query-gpu=name --format=csv,noheader")
-        checks.append(("spark ssh + nvidia-smi", "ok"))
+        BACKENDS["spark"].ssh(cfg, "nvidia-smi --query-gpu=name --format=csv,noheader", timeout=30)
+        free = BACKENDS["spark"].available_gb(cfg)
+        checks.append(("spark ssh + nvidia-smi", f"ok, {free:.0f} GB free"))
     except BackendError as err:
         checks.append(("spark ssh + nvidia-smi", f"FAILED: {str(err).splitlines()[0]}"))
     if is_remote(cfg):
         try:
-            client.budget(cfg)
-            checks.append(("gpupoold", f"ok at {client.server_url(cfg)}"))
+            report = client.health(cfg)
+            if report.get("ok"):
+                checks.append(("gpupoold", f"ok at {client.server_url(cfg)} (v{report.get('version')}, "
+                                           f"last tick {report.get('last_tick_age')} s ago)"))
+            else:
+                checks.append(("gpupoold", f"UNHEALTHY: {report}"))
         except client.ClientError as err:
             checks.append(("gpupoold", f"FAILED: {err}"))
     text = "\n".join(f"{name:28} {state}" for name, state in checks)
     emit(args, dict(checks), text)
+    bad = [state for _name, state in checks if not state.startswith("ok")]
+    return 1 if bad else 0
+
+
+def cmd_health(args, cfg):
+    if not is_remote(cfg):
+        print("local mode: no daemon configured", file=sys.stderr)
+        return 1
+    report = client.health(cfg)
+    text = ("healthy" if report.get("ok") else "UNHEALTHY") + \
+        f"  v{report.get('version')}  last tick {report.get('last_tick_age')} s ago" \
+        f"  uptime {report.get('uptime')} s  jobs {report.get('jobs')}"
+    if report.get("last_error"):
+        text += f"\nlast error: {report['last_error']}"
+    emit(args, report, text)
+    return 0 if report.get("ok") else 1
+
+
+def cmd_events(args, cfg):
+    if not is_remote(cfg):
+        rows = [dict(e) for e in ledger.events(ledger.connect(), args.job, args.limit)]
+        for row in rows:
+            row["at"] = datetime.fromtimestamp(row["at"]).isoformat(timespec="seconds")
+    else:
+        rows = client.events(cfg, args.job or "", args.limit)
+    lines = [f"{r['at']}  {r['job_id'] or '-':18} {r['kind']:14} {r['message'] or ''}"
+             + (f"  [{r['source']}]" if r.get("source") and r["source"] != "scheduler" else "")
+             for r in rows]
+    emit(args, rows, "\n".join(lines) or "no events")
+    return 0
+
+
+def cmd_retry(args, cfg):
+    if not is_remote(cfg):
+        print("retry needs the daemon (set GPUPOOL_SERVER or [client] server)", file=sys.stderr)
+        return 1
+    row = client.retry(cfg, args.job)
+    emit(args, row, job_line(row) + f"\nnext: gpupool status {row['id']}")
     return 0
 
 
@@ -206,7 +275,7 @@ def cmd_status(args, cfg):
         if args.job:
             rows = [client.job(cfg, args.job)]
         else:
-            rows = [r for r in client.jobs(cfg, 100) if r["status"] in ("queued", "running")]
+            rows = [r for r in client.jobs(cfg, 100) if r["status"] in ("queued", "dispatching", "running")]
     else:
         conn = ledger.connect()
         if args.job:
@@ -302,7 +371,8 @@ def build_parser():
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_init)
 
-    sub.add_parser("doctor", help="check CLIs, credentials, Spark ssh, daemon").set_defaults(func=cmd_doctor)
+    sub.add_parser("doctor", help="check CLIs, logins, Spark ssh, daemon").set_defaults(func=cmd_doctor)
+    sub.add_parser("health", help="is the daemon up and scheduling").set_defaults(func=cmd_health)
 
     p = sub.add_parser("serve", help="run gpupoold (the control plane)")
     p.add_argument("--host")
@@ -345,6 +415,15 @@ def build_parser():
     p.add_argument("--dest")
     p.set_defaults(func=cmd_fetch)
 
+    p = sub.add_parser("events", help="what happened to a job (or to all jobs), and who asked")
+    p.add_argument("job", nargs="?")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser("retry", help="run a finished job again as a new job")
+    p.add_argument("job")
+    p.set_defaults(func=cmd_retry)
+
     p = sub.add_parser("cancel", help="stop a job")
     p.add_argument("job")
     p.set_defaults(func=cmd_cancel)
@@ -357,7 +436,18 @@ def build_parser():
     return parser
 
 
+def add_own_bin_to_path():
+    """gpupool is often run through a link (/opt/homebrew/bin/gpupool) from a
+    shell that does not have the venv on PATH. The kaggle, colab and modal
+    CLIs live next to our own python, so put that folder on PATH."""
+    own_bin = str(Path(sys.executable).parent)
+    parts = os.environ.get("PATH", "").split(os.pathsep)
+    if own_bin not in parts:
+        os.environ["PATH"] = os.pathsep.join([own_bin, *parts])
+
+
 def main(argv=None):
+    add_own_bin_to_path()
     args = build_parser().parse_args(argv)
     cfg = load_config()
     try:

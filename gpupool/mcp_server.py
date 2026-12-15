@@ -84,6 +84,19 @@ def gpu_cancel(job_id: str) -> str:
     return as_text(client.cancel(cfg, job_id))
 
 
+@server.tool()
+def gpu_events(job_id: str = "", limit: int = 50) -> str:
+    """What happened to a job (submitted, waiting and why, running, retries, finished),
+    or to all jobs if job_id is empty. Read this when a job waits or fails."""
+    return as_text(client.events(cfg, job_id, limit))
+
+
+@server.tool()
+def gpu_retry(job_id: str) -> str:
+    """Run a finished (failed, cancelled or done) job again as a new job with the same code."""
+    return as_text(client.retry(cfg, job_id))
+
+
 def main():
     server.run()
 

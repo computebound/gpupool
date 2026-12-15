@@ -11,7 +11,8 @@ LABEL="com.computebound.gpupoold"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="$HOME/.gpupool-venv"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-LOG="$HOME/Library/Logs/gpupoold.log"
+LOG="$HOME/Library/Logs/gpupoold.log"            # gpupoold's own log, rotated by gpupoold
+STDIO_LOG="$HOME/Library/Logs/gpupoold.stdio.log"  # crashes and anything printed
 CONFIG="$HOME/.config/gpupool/config.toml"
 DOMAIN="gui/$(id -u)"
 
@@ -43,7 +44,11 @@ if [ ! -f "$CONFIG" ]; then
     echo "API token written to $CONFIG"
 fi
 
+PORT="$("$VENV/bin/python" -c 'from gpupool.config import load_config; print(load_config()["server"]["port"])')"
+
 # 3. launchd agent. PATH must include the venv (kaggle, colab, modal) and Homebrew.
+# AbandonProcessGroup: Colab and Modal jobs run in background driver
+# processes; a daemon restart must not kill them.
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,26 +67,51 @@ cat > "$PLIST" <<EOF
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$LOG</string>
-  <key>StandardErrorPath</key><string>$LOG</string>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>$STDIO_LOG</string>
+  <key>StandardErrorPath</key><string>$STDIO_LOG</string>
 </dict>
 </plist>
 EOF
 
+# bootout returns before the old daemon is gone; bootstrap fails (error 5)
+# if it runs too early. Wait for the old one, then retry a few times.
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-launchctl bootstrap "$DOMAIN" "$PLIST"
-sleep 2
-if curl -s -o /dev/null "http://127.0.0.1:8765/"; then
-    echo "gpupoold is up: http://127.0.0.1:8765/  (log: $LOG)"
-else
-    echo "gpupoold did not answer yet; check $LOG"
-fi
+for _ in $(seq 20); do
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+    sleep 0.5
+done
+for attempt in 1 2 3 4 5; do
+    launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null && break
+    [ "$attempt" = 5 ] && { echo "launchctl bootstrap failed; run: launchctl bootstrap $DOMAIN $PLIST"; exit 1; }
+    sleep 2
+done
+
+# 4. gpupool on every shell's PATH (/opt/homebrew/bin is in /etc/paths.d)
+for BIN in /opt/homebrew/bin /usr/local/bin; do
+    if [ -d "$BIN" ] && [ -w "$BIN" ]; then
+        ln -sfn "$VENV/bin/gpupool" "$BIN/gpupool"
+        echo "linked $BIN/gpupool"
+        break
+    fi
+done
+
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null; then
+        echo "gpupoold is up: http://127.0.0.1:$PORT/  (log: $LOG)"
+        break
+    fi
+done
+curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null || \
+    echo "gpupoold did not answer on port $PORT; check $STDIO_LOG and $LOG"
 
 cat <<EOF
 
 Next, on this Mac:
-  $VENV/bin/gpupool doctor              # ssh to spark, kaggle/colab/modal logins
-  tailscale serve --bg 8765             # https://<this-mac>.<tailnet>.ts.net
+  gpupool doctor                        # ssh to spark, kaggle/colab/modal logins
+  tailscale serve --bg $PORT            # https://<this-mac>.<tailnet>.ts.net
   sudo pmset -a sleep 0                 # never sleep (display sleep is fine)
 
 On each client machine:

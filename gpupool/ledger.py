@@ -28,6 +28,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     cost        REAL DEFAULT 0,     -- in the backend's budget unit
     note        TEXT
 );
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          REAL NOT NULL,
+    job_id      TEXT,               -- empty for daemon-wide events
+    kind        TEXT NOT NULL,      -- submitted, dispatched, finished, ...
+    message     TEXT,
+    source      TEXT                -- who caused it: scheduler, or the client that called the API
+);
+CREATE INDEX IF NOT EXISTS events_job ON events (job_id, id);
 CREATE TABLE IF NOT EXISTS adjustments (
     backend     TEXT NOT NULL,
     at          REAL NOT NULL,
@@ -44,9 +53,15 @@ QUEUE_COLUMNS = {
     "attempts": "INTEGER DEFAULT 0",
     "error": "TEXT",           # last dispatch error, or why a queued job is waiting
     "outputs": "TEXT",         # local folder holding fetched outputs
+    "last_seen": "REAL",       # last time a status check reached the backend
+    "status_failures": "INTEGER DEFAULT 0",  # status checks failed in a row
 }
 
 FINISHED = ("done", "failed", "cancelled")
+# A job is "active" from the moment we start handing it to a backend.
+# "dispatching" only lasts while a submit call runs; after a crash it tells
+# the daemon that the backend may already have the job.
+ACTIVE = ("dispatching", "running")
 
 
 def connect(path=None):
@@ -108,12 +123,61 @@ def job_spec(job):
     return json.loads(job["spec"]) if job["spec"] else {}
 
 
-def mark_dispatched(conn, job_id, backend, gpu, remote_ref):
-    conn.execute(
-        "UPDATE jobs SET status = 'running', backend = ?, gpu = ?, remote_ref = ?,"
-        " started_at = ?, attempts = attempts + 1, error = NULL WHERE id = ?",
-        (backend, gpu, remote_ref, time.time(), job_id),
+def mark_dispatching(conn, job_id, backend, gpu, remote_ref):
+    """Record where a job is going before the submit call, so a crash
+    mid-submit leaves enough behind to find the job again. Returns False if
+    the job was no longer queued (someone else took it): then do not submit."""
+    now = time.time()
+    cursor = conn.execute(
+        "UPDATE jobs SET status = 'dispatching', backend = ?, gpu = ?, remote_ref = ?,"
+        " started_at = ?, last_seen = ?, status_failures = 0, attempts = attempts + 1"
+        " WHERE id = ? AND status = 'queued'",
+        (backend, gpu, remote_ref, now, now, job_id),
     )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def touch_active(conn):
+    """At daemon start: time the daemon was down does not count as the
+    backend being silent."""
+    conn.execute("UPDATE jobs SET last_seen = ? WHERE status IN ('dispatching', 'running')",
+                 (time.time(),))
+    conn.commit()
+
+
+def mark_running(conn, job_id, remote_ref):
+    conn.execute(
+        "UPDATE jobs SET status = 'running', remote_ref = ?, error = NULL"
+        " WHERE id = ? AND status = 'dispatching'",
+        (remote_ref, job_id),
+    )
+    conn.commit()
+
+
+def requeue(conn, job_id):
+    """Put a job that a backend refused back in the queue."""
+    conn.execute(
+        "UPDATE jobs SET status = 'queued', backend = '', gpu = '', remote_ref = NULL,"
+        " started_at = NULL WHERE id = ? AND status = 'dispatching'",
+        (job_id,),
+    )
+    conn.commit()
+
+
+def active_jobs(conn):
+    return conn.execute("SELECT * FROM jobs WHERE status IN ('dispatching', 'running')").fetchall()
+
+
+def mark_seen(conn, job_id):
+    conn.execute("UPDATE jobs SET last_seen = ?, status_failures = 0 WHERE id = ?",
+                 (time.time(), job_id))
+    conn.commit()
+
+
+def mark_status_failure(conn, job_id, message):
+    conn.execute("UPDATE jobs SET status_failures = status_failures + 1, error = ? WHERE id = ?",
+                 (message, job_id))
     conn.commit()
 
 
@@ -140,6 +204,11 @@ def fail_queued(conn, job_id, message):
     conn.commit()
 
 
+def counts(conn):
+    rows = conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status").fetchall()
+    return {row["status"]: row["n"] for row in rows}
+
+
 def cancel_queued(conn, job_id):
     conn.execute(
         "UPDATE jobs SET status = 'cancelled', ended_at = ? WHERE id = ? AND status = 'queued'",
@@ -159,23 +228,69 @@ def list_jobs(conn, limit=20):
 
 
 def running_jobs(conn, backend):
+    """Jobs holding a slot on a backend: running, or being handed to it."""
     return conn.execute(
-        "SELECT * FROM jobs WHERE backend = ? AND status = 'running'", (backend,)
+        "SELECT * FROM jobs WHERE backend = ? AND status IN ('dispatching', 'running')", (backend,)
     ).fetchall()
 
 
-def finish_job(conn, job_id, status, rate):
-    """Mark a job finished and charge it: wall-clock hours times rate."""
+def finish_job(conn, job_id, status, rate, error=None, ended_at=None):
+    """Mark a job finished and charge it: wall-clock hours times rate.
+    ended_at: when the backend says the job ended (else now), so time the
+    daemon was down is not charged. Returns False if it had already finished."""
     job = get_job(conn, job_id)
     if job is None or job["status"] in FINISHED:
-        return
-    ended = time.time()
-    hours = (ended - job["started_at"]) / 3600
+        return False
+    now = time.time()
+    started = job["started_at"] or now
+    ended = min(max(ended_at or now, started), now)
+    hours = (ended - started) / 3600
     conn.execute(
-        "UPDATE jobs SET status = ?, ended_at = ?, cost = ? WHERE id = ?",
-        (status, ended, hours * rate, job_id),
+        "UPDATE jobs SET status = ?, ended_at = ?, cost = ?, error = COALESCE(?, error) WHERE id = ?",
+        (status, ended, hours * rate, error, job_id),
     )
     conn.commit()
+    return True
+
+
+# --- events: what happened to each job, and who asked -----------------------
+
+def event(conn, job_id, kind, message="", source="scheduler"):
+    conn.execute(
+        "INSERT INTO events (at, job_id, kind, message, source) VALUES (?, ?, ?, ?, ?)",
+        (time.time(), job_id or "", kind, message, source),
+    )
+    conn.commit()
+
+
+def events(conn, job_id=None, limit=100):
+    """Newest last."""
+    if job_id:
+        rows = conn.execute("SELECT * FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+                            (job_id, limit)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return list(reversed(rows))
+
+
+def last_event(conn, job_id):
+    return conn.execute("SELECT * FROM events WHERE job_id = ? ORDER BY id DESC LIMIT 1",
+                        (job_id,)).fetchone()
+
+
+def backup(conn, folder, keep=14):
+    """Copy the ledger to folder/ledger-YYYYMMDD.db once a day; keep the newest `keep`."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"ledger-{datetime.now().strftime('%Y%m%d')}.db"
+    if target.exists():
+        return None
+    copy = sqlite3.connect(target)
+    with copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("ledger-*.db"))[:-keep]:
+        old.unlink()
+    return target
 
 
 def adjust(conn, backend, cost, note=""):

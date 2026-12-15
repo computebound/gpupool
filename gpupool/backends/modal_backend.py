@@ -8,7 +8,7 @@ Spends Modal credit ($30/month on Starter). Past that it bills your card,
 so the router refuses to go over unless you pass --allow-spend.
 """
 
-from .common import (BackendError, driver_log, driver_status, job_dir, kill_driver,
+from .common import (BackendError, driver_ended_at, driver_log, driver_status, job_dir, kill_driver,
                      make_bundle, run, runner_source, spawn_driver)
 
 
@@ -36,6 +36,10 @@ def main():
 
 def app_name(job_id):
     return f"gpupool-{job_id}"
+
+
+def remote_ref(cfg, job_id):
+    return app_name(job_id)
 
 
 def submit(cfg, job_id, gpu, workdir, script, args, pip, hours):
@@ -66,9 +70,14 @@ def status(cfg, job):
         listing = run(["modal", "app", "list"], check=False)
         for line in listing.splitlines():
             if job["remote_ref"] in line:
-                return "running" if "running" in line.lower() else "done"
+                # detached apps show as "ephemeral (detached)" while they run
+                return "done" if "stopped" in line.lower() else "running"
         return "failed"
     return state
+
+
+def ended_at(cfg, job):
+    return driver_ended_at(job["id"])
 
 
 def logs(cfg, job, tail=100):
@@ -77,7 +86,8 @@ def logs(cfg, job, tail=100):
 
 def fetch(cfg, job, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    run(["modal", "volume", "get", "--force", cfg["modal"]["volume"], f"/{job['id']}", str(dest)])
+    run(["modal", "volume", "get", "--force", cfg["modal"]["volume"], f"/{job['id']}", str(dest)],
+        timeout=1800)
     return dest
 
 
