@@ -146,11 +146,42 @@ operates in local mode against the local SQLite ledger.
 ### Dashboard & authentication
 
 When `server.token` is set:
-- `/api/*` requires `Authorization: Bearer <token>`.
-- The HTML dashboard at `/` requires either `Authorization: Bearer <token>` or HTTP Basic auth
-  (any username, password = `<token>`). Set `dashboard_public = true` under `[server]` to serve `/`
-  without auth on a trusted private network.
+- `/api/*` accepts either the owner token (`server.token`) or a scoped guest/peer token under `[server.clients.<name>]`.
+- The HTML dashboard at `/` requires the owner token (Bearer or HTTP Basic with password = `<token>`), unless `dashboard_public = true` is set under `[server]`.
 - `/healthz` stays unauthenticated for service monitors.
+
+### Peer Federation (Cluster of Pools)
+
+Multiple `gpupoold` instances can form a federated pool over a private network (such as Tailscale node sharing) without sharing credentials:
+
+1. **On the sharing host**, issue a scoped client token in `~/.config/gpupool/config.toml` and (for SSH hosts) enable Docker sandboxing so guest scripts cannot access host files or credentials:
+   ```toml
+   [spark]
+   runner = "docker"
+   docker_image = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
+   docker_network = "none"
+
+   [server.clients.teammate]
+   token = "<random-token>"
+   backends = ["spark"]     # restrict guests to specific backends
+   allow_spend = false      # guests can never authorize paid overages
+   max_priority = -1        # owner jobs (priority >= 0) always run first
+   quota_hours_week = 10.0  # optional rolling 7-day GPU-hour cap
+   ```
+   Guest tokens can only view/logs/fetch/cancel their own jobs, cannot call `/api/adjust` or view `/`, and forwarded peer requests (`X-Gpupool-Hops: 1`) never re-forward to another peer (preventing routing loops).
+
+2. **On the calling host**, add the peer and include `peer:<name>` in `order`:
+   ```toml
+   order = ["spark", "peer:teammate", "kaggle", "colab", "modal"]
+
+   [peers.teammate]
+   enabled = true
+   url = "https://teammate-host.<tailnet>.ts.net"
+   token = "<scoped-token-from-teammate>"
+   ```
+   `gpupool plan`, `gpupool budget`, `gpupool submit`, `gpupool logs`, `gpupool fetch`, `gpupool cancel`, and `gpupool doctor` all work transparently across `peer:<name>` backends.
+
+> **Security & ToS note:** Only share self-hosted GPUs or authorized team/org workspaces; sharing personal consumer cloud accounts may violate provider terms of service. Always use container isolation (`runner = "docker"`) before letting other users execute code on your host.
 
 ### MCP server
 

@@ -32,6 +32,25 @@ remote_root = "~/gpupool-jobs"
 python = "python3"             # point at a venv python if you have one
 max_concurrent = 1
 memory_mode = "auto"           # auto (nvidia-smi VRAM, else free -m) | vram | unified
+# Set runner = "docker" to isolate jobs from host files/credentials (recommended when sharing with peers):
+# runner = "docker"
+# docker_image = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
+# docker_network = "none"      # set "bridge" if jobs need --pip or internet downloads
+
+# --- Optional: Peer Federation (cluster multiple gpupoold pools) ---
+# 1) Share your pool with a peer using a scoped client token (credentials stay on your host):
+# [server.clients.friend]
+# token = "<random-hex-token>"
+# backends = ["spark"]         # restrict guests to specific backends (e.g. self-hosted GPU only)
+# allow_spend = false          # guests cannot authorize paid overages
+# max_priority = -1            # owner jobs (priority >= 0) always jump ahead of guest jobs
+# quota_hours_week = 10.0      # optional rolling 7-day GPU-hour cap for this client
+#
+# 2) Add a friend/teammate's gpupoold as a backend, then include "peer:friend" in `order` above:
+# [peers.friend]
+# enabled = true
+# url = "https://friend-host.<tailnet>.ts.net"
+# token = "<scoped-token-from-friend>"
 
 [kaggle]
 enabled = true

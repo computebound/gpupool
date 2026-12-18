@@ -16,9 +16,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import client, ledger, router
-from .backends import BACKENDS, BackendError
+from .backends import BACKENDS, BackendError, get_backend
 from .backends.common import run as run_command
-from .config import CONFIG_PATH, load_config
+from .config import CONFIG_PATH, backend_section, load_config
 
 
 # --- output helpers ------------------------------------------------------
@@ -48,7 +48,7 @@ def job_line(row):
 
 
 def rate_for(cfg, backend, gpu):
-    return cfg[backend].get("rate", {}).get(gpu, 0.0)
+    return backend_section(cfg, backend).get("rate", {}).get(gpu, 0.0)
 
 
 def is_remote(cfg):
@@ -118,6 +118,19 @@ def cmd_doctor(args, cfg):
                 for g in info["gpus"]
             )
             checks.append(("spark ssh + nvidia-smi", f"ok, {desc}"))
+    for peer_name, psec in (cfg.get("peers") or {}).items():
+        if not psec.get("enabled", True):
+            continue
+        pname = f"peer:{peer_name}"
+        mod = get_backend(pname)
+        try:
+            rep = mod.health(cfg)
+            if rep.get("ok"):
+                checks.append((pname, f"ok at {psec.get('url')} (v{rep.get('version')})"))
+            else:
+                checks.append((pname, f"UNHEALTHY: {rep}"))
+        except BackendError as err:
+            checks.append((pname, f"FAILED: {str(err).splitlines()[0]}"))
     if is_remote(cfg):
         try:
             report = client.health(cfg)
@@ -305,9 +318,9 @@ def local_submit(args, cfg):
         return 0
 
     job_id = ledger.new_job_id()
-    ref = BACKENDS[choice["backend"]].submit(cfg, job_id, choice["gpu"], workdir, args.script,
-                                             args.script_args, args.pip, args.hours,
-                                             vram=args.vram, provider_id=choice.get("provider_id", ""))
+    ref = get_backend(choice["backend"]).submit(cfg, job_id, choice["gpu"], workdir, args.script,
+                                                args.script_args, args.pip, args.hours,
+                                                vram=args.vram, provider_id=choice.get("provider_id", ""))
     ledger.add_job(conn, job_id, choice["backend"], choice["gpu"], args.script, args.hours, ref)
     emit(args, {"id": job_id, "backend": choice["backend"], "gpu": choice["gpu"], "ref": ref,
                 "est_cost": choice["cost"], "unit": choice["unit"]},
@@ -322,7 +335,7 @@ def local_refresh(cfg, conn, job):
     """Ask the backend about a running job; record it in the ledger if it ended."""
     if job["status"] != "running":
         return
-    state = BACKENDS[job["backend"]].status(cfg, job)
+    state = get_backend(job["backend"]).status(cfg, job)
     if state != "running":
         ledger.finish_job(conn, job["id"], state, rate_for(cfg, job["backend"], job["gpu"]))
 
@@ -373,7 +386,7 @@ def cmd_logs(args, cfg):
         print(client.logs(cfg, args.job, args.tail))
     else:
         _conn, job = local_job(args.job)
-        print(BACKENDS[job["backend"]].logs(cfg, job, args.tail))
+        print(get_backend(job["backend"]).logs(cfg, job, args.tail))
     return 0
 
 
@@ -383,7 +396,7 @@ def cmd_fetch(args, cfg):
         path = client.fetch(cfg, args.job, dest)
     else:
         _conn, job = local_job(args.job)
-        path = BACKENDS[job["backend"]].fetch(cfg, job, dest)
+        path = get_backend(job["backend"]).fetch(cfg, job, dest)
     emit(args, {"job": args.job, "path": str(path)}, f"outputs in {path}")
     return 0
 
@@ -393,7 +406,7 @@ def cmd_cancel(args, cfg):
         client.cancel(cfg, args.job)
     else:
         conn, job = local_job(args.job)
-        BACKENDS[job["backend"]].cancel(cfg, job)
+        get_backend(job["backend"]).cancel(cfg, job)
         ledger.finish_job(conn, job["id"], "cancelled", rate_for(cfg, job["backend"], job["gpu"]))
     print(f"{args.job} cancelled")
     return 0
@@ -413,8 +426,8 @@ def cmd_adjust(args, cfg):
 def add_request_flags(p):
     p.add_argument("--vram", type=float, default=0, help="minimum GPU memory in GB")
     p.add_argument("--hours", type=float, default=1.0, help="estimated run time")
-    p.add_argument("--gpu", help="exact GPU: t4 l4 a10 l40s a100 h100 gb10")
-    p.add_argument("--backend", choices=list(BACKENDS), help="force a backend")
+    p.add_argument("--gpu", help="exact GPU: t4 l4 a10 l40s a100 h100 gb10 ...")
+    p.add_argument("--backend", help="force a backend (e.g. spark, kaggle, colab, modal, peer:<name>)")
     p.add_argument("--allow-spend", action="store_true", help="let Modal bill past the free credit")
 
 

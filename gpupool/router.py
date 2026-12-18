@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import ledger
-from .backends import BACKENDS, BackendError
-from .config import user_cap_of
+from .backends import BACKENDS, BackendError, get_backend, is_peer
+from .config import backend_section, user_cap_of
 
 
 # A backend that refuses a submit is retried after a pause that doubles each
@@ -58,6 +58,7 @@ class Request:
     allow_spend: bool = False
     exclude: list = field(default_factory=list)   # backends given up on for this job
     wait: dict = field(default_factory=dict)      # backend -> seconds until it may be retried
+    allowed_backends: list | None = None          # optional per-client/hop allowlist
 
 
 @dataclass
@@ -110,7 +111,7 @@ def _iso_ts(ts):
 
 def discover_backend(cfg, backend):
     """Ask a backend for its read-only capability report."""
-    mod = BACKENDS.get(backend)
+    mod = get_backend(backend)
     fn = getattr(mod, "discover", None)
     if fn is not None:
         try:
@@ -120,7 +121,7 @@ def discover_backend(cfg, backend):
                     "freshness": "unknown", "observed_at": None, "gpus": [],
                     "error": str(err).splitlines()[0], "error_kind": "unreachable"}
 
-    section = cfg.get(backend, {})
+    section = backend_section(cfg, backend)
     rates = section.get("rate", {})
     names = list(section.get("gpus", {}).keys()) or list(rates.keys()) or ["default"]
     gpus = []
@@ -144,12 +145,12 @@ def discover_backend(cfg, backend):
 def provider_balance(cfg, backend, force=False, now=None, refresh_if_stale=False):
     """Read-only balance/quota reading from a backend, with staleness & expiry checks."""
     now = now or time.time()
-    mod = BACKENDS.get(backend)
+    mod = get_backend(backend)
     fn = getattr(mod, "balance", None)
     if fn is None:
         return {
             "backend": backend, "account": "default", "source": "none",
-            "unit": cfg.get(backend, {}).get("unit") or "units",
+            "unit": backend_section(cfg, backend).get("unit") or "units",
             "status": "unsupported", "supports": {"balance": False, "usage": False, "reset": False, "expiration": False},
             "remaining": None, "used": None, "total": None, "billed_cost": None,
             "resets_at": None, "expires_at": None, "observed_at": now,
@@ -206,7 +207,7 @@ def provider_balance(cfg, backend, force=False, now=None, refresh_if_stale=False
 
 
 def _effective_rates(cfg, backend, discovery=None):
-    rates = dict(cfg.get(backend, {}).get("rate", {}))
+    rates = dict(backend_section(cfg, backend).get("rate", {}))
     if discovery:
         for entry in discovery.get("gpus", []):
             if entry.get("rate") is not None and entry["name"] not in rates:
@@ -263,7 +264,7 @@ def evaluate_budget(conn, cfg, backend, force=False, now=None, discovery=None, r
     cap = user_cap_of(cfg, backend)
     cap_amount = cap[0] if cap else None
     cap_period = cap[2] if cap else None
-    local_period = cap_period or cfg.get(backend, {}).get("cap_period") or "month"
+    local_period = cap_period or backend_section(cfg, backend).get("cap_period") or "month"
     local_used = ledger.spent(conn, backend, local_period, now=now)
 
     provider_rem = bal.get("remaining")
@@ -384,7 +385,7 @@ def _match_gpu(entry, wanted):
 
 
 def _evaluate_gpu_candidates(conn, cfg, backend, discovery, req, now):
-    section = cfg[backend]
+    section = backend_section(cfg, backend)
     rates = section.get("rate", {})
     account = discovery.get("account", "default")
     advertised = list(discovery.get("gpus", []))
@@ -515,7 +516,13 @@ def check_backend(conn, cfg, backend, req, now=None, refresh_balances=False):
     """Return (Choice, tier, None, detail) if the backend fits,
     else (None, None, reason, detail)."""
     now = now or time.time()
-    section = cfg[backend]
+    section = backend_section(cfg, backend)
+    if is_peer(backend) and not section:
+        return None, None, f"peer '{backend}' not configured", {
+            "backend": backend, "category": "disabled", "reason": f"peer '{backend}' not configured",
+            "permanent": PERMANENT, "freshness": "live", "evidence": "missing [peers.<name>]",
+            "constraint": "disabled",
+        }
     if not section.get("enabled", True):
         return None, None, "disabled in config", {
             "backend": backend, "category": "disabled", "reason": "disabled in config",
@@ -708,7 +715,14 @@ def check_backend(conn, cfg, backend, req, now=None, refresh_balances=False):
 
 
 def candidates(cfg, req):
-    return [req.backend] if req.backend else list(cfg["order"])
+    if req.backend:
+        pool = [req.backend]
+    else:
+        pool = list(cfg["order"])
+    if req.allowed_backends is not None:
+        allowed = set(req.allowed_backends)
+        pool = [b for b in pool if b in allowed]
+    return pool
 
 
 def plan(conn, cfg, req, now=None, refresh_balances=False):
@@ -762,14 +776,17 @@ def hopeless(cfg, req, result):
     return result.choice is None and set(candidates(cfg, req)) <= set(result.impossible)
 
 
-def budget_rows(conn, cfg, force=False, now=None):
+def budget_rows(conn, cfg, force=False, now=None, allowed_backends=None):
     """One structured budget dict per backend in cfg['order'], reading directly
     from each provider and keeping provider balance, usage, local spend,
     reservations, and explicit user caps separate."""
     now = now or time.time()
+    allowed = set(allowed_backends) if allowed_backends is not None else None
     rows = []
     for backend in cfg["order"]:
-        if not cfg.get(backend, {}).get("enabled", True):
+        if allowed is not None and backend not in allowed:
+            continue
+        if not backend_section(cfg, backend).get("enabled", True):
             continue
         rows.append(evaluate_budget(conn, cfg, backend, force=force, now=now))
     return rows

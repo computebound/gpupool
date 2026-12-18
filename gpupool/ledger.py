@@ -68,6 +68,8 @@ QUEUE_COLUMNS = {
     "outputs": "TEXT",         # local folder holding fetched outputs
     "last_seen": "REAL",       # last time a status check reached the backend
     "status_failures": "INTEGER DEFAULT 0",  # status checks failed in a row
+    "client": "TEXT DEFAULT ''",             # authenticated client name ("owner" or guest name)
+    "external_id": "TEXT DEFAULT ''",        # caller-supplied idempotency key for peer forwarding
 }
 
 FINISHED = ("done", "failed", "cancelled")
@@ -116,13 +118,46 @@ def add_job(conn, job_id, backend, gpu, script, est_hours, remote_ref="", note="
 
 # --- queue (used by the daemon) -------------------------------------------
 
-def enqueue(conn, job_id, spec, priority=0):
+def enqueue(conn, job_id, spec, priority=0, client="", external_id=""):
     conn.execute(
-        "INSERT INTO jobs (id, backend, gpu, script, status, est_hours, priority, spec, submitted_at)"
-        " VALUES (?, '', '', ?, 'queued', ?, ?, ?, ?)",
-        (job_id, spec["script"], spec["hours"], priority, json.dumps(spec), time.time()),
+        "INSERT INTO jobs (id, backend, gpu, script, status, est_hours, priority, spec, submitted_at, client, external_id)"
+        " VALUES (?, '', '', ?, 'queued', ?, ?, ?, ?, ?, ?)",
+        (job_id, spec["script"], spec["hours"], priority, json.dumps(spec), time.time(),
+         client or "", external_id or ""),
     )
     conn.commit()
+
+
+def get_by_external_id(conn, client_name, external_id):
+    if not external_id:
+        return None
+    return conn.execute(
+        "SELECT * FROM jobs WHERE client = ? AND external_id = ? ORDER BY submitted_at DESC LIMIT 1",
+        (client_name or "", external_id),
+    ).fetchone()
+
+
+def list_jobs_for_client(conn, client_name, limit=20):
+    return conn.execute(
+        "SELECT * FROM jobs WHERE client = ? ORDER BY COALESCE(started_at, submitted_at) DESC LIMIT ?",
+        (client_name, limit),
+    ).fetchall()
+
+
+def client_hours_used(conn, client_name, period="week", now=None):
+    """Rolling GPU-hours used + reserved by a specific client in the period."""
+    since = period_start(period, now)
+    finished = conn.execute(
+        "SELECT COALESCE(SUM(MAX(0, ended_at - started_at) / 3600.0), 0)"
+        " FROM jobs WHERE client = ? AND started_at IS NOT NULL AND ended_at >= ?",
+        (client_name, since),
+    ).fetchone()[0]
+    pending = conn.execute(
+        "SELECT COALESCE(SUM(est_hours), 0)"
+        " FROM jobs WHERE client = ? AND status IN ('queued', 'dispatching', 'running')",
+        (client_name,),
+    ).fetchone()[0]
+    return float(finished) + float(pending)
 
 
 def queued_jobs(conn):
@@ -284,6 +319,23 @@ def events(conn, job_id=None, limit=100):
                             (job_id, limit)).fetchall()
     else:
         rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return list(reversed(rows))
+
+
+def events_for_client(conn, client_name, job_id=None, limit=100):
+    """Newest last, filtered to jobs owned by `client_name`."""
+    if job_id:
+        rows = conn.execute(
+            "SELECT e.* FROM events e JOIN jobs j ON e.job_id = j.id"
+            " WHERE j.client = ? AND e.job_id = ? ORDER BY e.id DESC LIMIT ?",
+            (client_name, job_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT e.* FROM events e JOIN jobs j ON e.job_id = j.id"
+            " WHERE j.client = ? ORDER BY e.id DESC LIMIT ?",
+            (client_name, limit),
+        ).fetchall()
     return list(reversed(rows))
 
 

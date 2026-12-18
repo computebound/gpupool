@@ -27,7 +27,8 @@ DEFAULTS = {
     "server": {
         "host": "127.0.0.1",          # put it on your private network / tailnet
         "port": 8765,
-        "token": "",                  # if set, clients (and dashboard unless dashboard_public=true) must authenticate
+        "token": "",                  # owner token: full access to API and dashboard
+        "clients": {},                # optional scoped guest/peer tokens: {name: {token, backends, allow_spend, max_priority, quota_hours_week}}
         "dashboard_public": False,    # set true to serve GET / without auth even when token is set
         "max_bundle_mb": 100,         # max decoded workdir tarball size accepted on POST /api/jobs
         "observation_ttl_seconds": 86400,  # expire cached provider/device observations after 24 h
@@ -37,6 +38,10 @@ DEFAULTS = {
         "lost_after_minutes": 180,    # a running job whose backend stays unreachable this long is failed
         "log_file": DEFAULT_LOG_FILE, # rotated at 5 MB, 5 files kept
     },
+
+    # Federated remote gpupoold peers, referenced in `order` as "peer:<name>".
+    # Example: [peers.friend] url = "https://friend.tailnet.ts.net", token = "..."
+    "peers": {},
 
     # where the CLI and MCP server send requests. Empty = run locally, no daemon.
     # GPUPOOL_SERVER / GPUPOOL_TOKEN environment variables override these.
@@ -50,6 +55,9 @@ DEFAULTS = {
         "host": "spark",              # an ssh alias from ~/.ssh/config
         "remote_root": "~/gpupool-jobs",
         "python": "python3",
+        "runner": "host",             # host (direct) | docker (isolated container for guest/peer jobs)
+        "docker_image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+        "docker_network": "none",     # none (isolated) | bridge (if --pip or downloads are needed)
         "max_concurrent": 1,
         "gpus": {},                   # optional overrides; discovered live via SSH by default
         "check_memory": True,         # ask the host how much memory is free before sending a job
@@ -113,6 +121,13 @@ def load_config(path=None):
     return merge(DEFAULTS, user)
 
 
+def backend_section(cfg, backend):
+    """Return the config dict for a local backend or a configured `peer:<name>`."""
+    if backend.startswith("peer:"):
+        return cfg.get("peers", {}).get(backend[5:], {})
+    return cfg.get(backend, {})
+
+
 def user_cap_of(cfg, backend):
     """Return explicit user-configured cap (amount, unit, period) or None.
 
@@ -120,7 +135,7 @@ def user_cap_of(cfg, backend):
     when the user explicitly configured `spend_cap` (or legacy `budget_*`)
     for that backend.
     """
-    section = cfg.get(backend, {})
+    section = backend_section(cfg, backend)
     unit_map = {"kaggle": "hours", "colab": "units", "modal": "dollars"}
     legacy_key = {"kaggle": "budget_hours", "colab": "budget_units", "modal": "budget_dollars"}
     unit = section.get("unit") or unit_map.get(backend)

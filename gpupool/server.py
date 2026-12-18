@@ -34,9 +34,9 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from . import __version__, ledger, router, scheduler
-from .backends import BACKENDS, BackendError
+from .backends import BACKENDS, BackendError, get_backend, is_peer, known_backends
 from .backends.common import job_dir
-from .config import DATA_DIR, DEFAULT_LOG_FILE, load_config
+from .config import DATA_DIR, DEFAULT_LOG_FILE, backend_section, load_config
 
 
 SUBMIT_WAIT_SECONDS = 10     # how long POST /api/jobs waits to report where the job went
@@ -56,6 +56,7 @@ class SubmitBody(PlanBody):
     pip: list[str] = []
     priority: int = 0
     bundle_b64: str                     # tar.gz of the work dir, base64
+    external_id: str = ""               # optional idempotency key for peer forwarding
 
 
 class AdjustBody(BaseModel):
@@ -99,6 +100,60 @@ def setup_logging(cfg):
     return path
 
 
+def resolve_client(cfg, authorization):
+    """Authenticate Bearer token as owner or a scoped guest/peer client.
+
+    Returns a principal dict:
+      {name, role ('owner'|'guest'), backends (list|None), allow_spend (bool),
+       max_priority (int|None), quota_hours_week (float|None)}
+    """
+    owner_token = cfg["server"].get("token") or ""
+    clients = cfg["server"].get("clients") or {}
+    if not owner_token and not clients:
+        return {"name": "owner", "role": "owner", "backends": None,
+                "allow_spend": True, "max_priority": None, "quota_hours_week": None}
+    if owner_token and hmac.compare_digest(authorization.encode(), f"Bearer {owner_token}".encode()):
+        return {"name": "owner", "role": "owner", "backends": None,
+                "allow_spend": True, "max_priority": None, "quota_hours_week": None}
+    for name, entry in clients.items():
+        tok = entry.get("token") or ""
+        if tok and hmac.compare_digest(authorization.encode(), f"Bearer {tok}".encode()):
+            allowed = entry.get("backends")
+            quota = entry.get("quota_hours_week")
+            return {
+                "name": name,
+                "role": "guest",
+                "backends": list(allowed) if allowed else None,
+                "allow_spend": bool(entry.get("allow_spend", False)),
+                "max_priority": entry.get("max_priority", -1),
+                "quota_hours_week": float(quota) if quota else None,
+            }
+    raise HTTPException(401, "bad or missing token")
+
+
+def allowed_backends_for(cfg, principal, hops=0):
+    """Compute which backends a caller may view or submit to.
+
+    Forwarded peer calls (hops >= 1) may NEVER re-forward to another peer:*
+    backend, guaranteeing a 1-hop maximum and preventing forwarding loops.
+    """
+    pool = [b for b in cfg["order"] if backend_section(cfg, b).get("enabled", True)]
+    if hops >= 1:
+        pool = [b for b in pool if not is_peer(b)]
+    if principal["backends"] is not None:
+        allow = set(principal["backends"])
+        pool = [b for b in pool if b in allow]
+    return pool
+
+
+def request_hops(request):
+    raw = request.headers.get("x-gpupool-hops", "0").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 def create_app(cfg=None, db_path=None, run_scheduler=True):
     cfg = cfg or load_config()
 
@@ -121,10 +176,13 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
         finally:
             conn.close()
 
-    def check_token(authorization: str = Header(default="")):
-        token = cfg["server"]["token"]
-        if token and not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
-            raise HTTPException(401, "bad or missing token")
+    def current_client(authorization: str = Header(default="")):
+        return resolve_client(cfg, authorization)
+
+    def require_owner(principal=Depends(current_client)):
+        if principal["role"] != "owner":
+            raise HTTPException(403, "owner access required")
+        return principal
 
     def check_dashboard_auth(authorization: str = Header(default="")):
         token = cfg["server"]["token"]
@@ -143,23 +201,72 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
         raise HTTPException(401, "authentication required",
                             headers={"WWW-Authenticate": 'Basic realm="gpupoold"'})
 
-    api = [Depends(check_token)]
     dash = [Depends(check_dashboard_auth)]
 
-    def find_job(conn, job_id):
+    def find_job(conn, job_id, principal):
         job = ledger.get_job(conn, job_id)
         if job is None:
             raise HTTPException(404, f"no job {job_id}")
+        if principal["role"] != "owner" and (job["client"] or "") != principal["name"]:
+            raise HTTPException(403, "cannot access another client's job")
         return job
 
-    @app.get("/api/budget", dependencies=api)
-    def budget(conn=Depends(db)):
-        return router.budget_rows(conn, cfg)
+    @app.get("/api/capabilities")
+    def capabilities(request: Request, conn=Depends(db), principal=Depends(current_client)):
+        """Read-only summary of local backends & GPUs this caller may use (never forwards to peers)."""
+        pool = allowed_backends_for(cfg, principal, hops=max(1, request_hops(request)))
+        gpus = []
+        unmetered_only = bool(pool)
+        for name in pool:
+            disc = router.discover_backend(cfg, name)
+            bview = router.evaluate_budget(conn, cfg, name, discovery=disc)
+            if bview["status"] != "not_applicable":
+                unmetered_only = False
+            for entry in disc.get("gpus", []):
+                gpus.append({
+                    "name": entry["name"],
+                    "provider_id": entry.get("provider_id", entry["name"]),
+                    "source_backend": name,
+                    "vram_gb": entry.get("vram_gb"),
+                    "vram_free_gb": entry.get("vram_free_gb"),
+                    "vram_source": entry.get("vram_source", "unknown"),
+                    "rate": entry.get("rate"),
+                    "eligible": entry.get("eligible", "unknown"),
+                    "freshness": disc.get("freshness", "unknown"),
+                    "evidence": f"{name}: {entry.get('evidence', '')}",
+                })
+        quota_total = principal["quota_hours_week"]
+        quota_left = None
+        if quota_total is not None:
+            used_h = ledger.client_hours_used(conn, principal["name"], period="week")
+            quota_left = round(max(quota_total - used_h, 0.0), 4)
+        return {
+            "client": principal["name"],
+            "role": principal["role"],
+            "backends": pool,
+            "gpus": gpus,
+            "unmetered_only": unmetered_only,
+            "allow_spend": principal["allow_spend"],
+            "max_priority": principal["max_priority"],
+            "quota_hours_week": quota_total,
+            "quota_hours_left": quota_left,
+        }
 
-    @app.post("/api/plan", dependencies=api)
-    def plan(body: PlanBody, conn=Depends(db)):
+    @app.get("/api/budget")
+    def budget(request: Request, conn=Depends(db), principal=Depends(current_client)):
+        pool = allowed_backends_for(cfg, principal, hops=request_hops(request))
+        return router.budget_rows(conn, cfg, allowed_backends=pool)
+
+    @app.post("/api/plan")
+    def plan(body: PlanBody, request: Request, conn=Depends(db), principal=Depends(current_client)):
+        if body.allow_spend and not principal["allow_spend"]:
+            raise HTTPException(403, "client is not authorized for allow_spend")
+        pool = allowed_backends_for(cfg, principal, hops=request_hops(request))
+        if body.backend and body.backend not in pool:
+            raise HTTPException(403, f"backend '{body.backend}' is not allowed for this client")
         result = router.plan(conn, cfg, router.Request(body.vram, body.hours, body.gpu,
-                                                       body.backend, body.allow_spend))
+                                                       body.backend, body.allow_spend,
+                                                       allowed_backends=pool))
         choice = result.choice.__dict__ if result.choice else None
         return {"choice": choice,
                 "skipped": [{"backend": b, "reason": r} for b, r in result.skipped],
@@ -172,10 +279,37 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
         report["version"] = __version__
         return JSONResponse(report, status_code=200 if report["ok"] else 503)
 
-    @app.post("/api/jobs", dependencies=api)
-    def submit(body: SubmitBody, request: Request, conn=Depends(db)):
-        if body.backend and body.backend not in BACKENDS:
+    @app.post("/api/jobs")
+    def submit(body: SubmitBody, request: Request, conn=Depends(db), principal=Depends(current_client)):
+        hops = request_hops(request)
+        if body.allow_spend and not principal["allow_spend"]:
+            raise HTTPException(403, "client is not authorized for allow_spend")
+        if body.backend and body.backend not in known_backends(cfg):
             raise HTTPException(400, f"unknown backend {body.backend}")
+        pool = allowed_backends_for(cfg, principal, hops=hops)
+        if body.backend and body.backend not in pool:
+            raise HTTPException(403, f"backend '{body.backend}' is not allowed for this client")
+        if not pool:
+            raise HTTPException(403, "no local backends available for this client")
+
+        # Idempotent peer submission: if external_id was already accepted for this client, return it.
+        if body.external_id:
+            existing = ledger.get_by_external_id(conn, principal["name"], body.external_id)
+            if existing is not None:
+                return job_json(existing)
+
+        if principal["quota_hours_week"] is not None:
+            used_h = ledger.client_hours_used(conn, principal["name"], period="week")
+            if used_h + body.hours > principal["quota_hours_week"]:
+                raise HTTPException(
+                    429,
+                    f"weekly client quota exceeded ({used_h:.2f}h + {body.hours:.2f}h > {principal['quota_hours_week']:.2f}h)",
+                )
+
+        priority = body.priority
+        if principal["max_priority"] is not None:
+            priority = min(priority, principal["max_priority"])
+
         max_mb = cfg["server"].get("max_bundle_mb", 100)
         max_bytes = int(max_mb * 1024 * 1024) if max_mb else 0
         if max_bytes and len(body.bundle_b64) > (max_bytes * 4 // 3) + 16:
@@ -197,15 +331,20 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
             shutil.rmtree(job_dir(job_id), ignore_errors=True)
             raise HTTPException(400, f"{body.script} is not in the uploaded work dir")
 
-        spec = body.model_dump(exclude={"bundle_b64", "priority"})
+        spec = body.model_dump(exclude={"bundle_b64", "priority", "external_id"})
         spec["exclude"] = []
-        ledger.enqueue(conn, job_id, spec, body.priority)
+        if principal["role"] != "owner" or hops >= 1:
+            spec["allowed_backends"] = pool
+        ledger.enqueue(conn, job_id, spec, priority, client=principal["name"],
+                       external_id=body.external_id)
+        who = caller(request)
+        src_label = who if principal["role"] == "owner" else f"{principal['name']} ({who})"
         scheduler.record(conn, job_id, "submitted",
                          f"{body.script} vram={body.vram} hours={body.hours}"
                          + (f" backend={body.backend}" if body.backend else "")
                          + (f" gpu={body.gpu}" if body.gpu else "")
-                         + (f" priority={body.priority}" if body.priority else ""),
-                         source=caller(request))
+                         + (f" priority={priority}" if priority else ""),
+                         source=src_label)
         return job_json(wait_for_dispatch(conn, job_id))
 
     def wait_for_dispatch(conn, job_id):
@@ -222,10 +361,10 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
             time.sleep(0.25)
         return ledger.get_job(conn, job_id)
 
-    @app.post("/api/jobs/{job_id}/retry", dependencies=api)
-    def retry(job_id: str, request: Request, conn=Depends(db)):
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry(job_id: str, request: Request, conn=Depends(db), principal=Depends(current_client)):
         """Run a finished job again as a new job, with the same code and settings."""
-        old = find_job(conn, job_id)
+        old = find_job(conn, job_id, principal)
         if old["status"] not in ledger.FINISHED:
             raise HTTPException(409, f"{job_id} is {old['status']}; retry only finished jobs")
         old_src = job_dir(job_id) / "src"
@@ -233,45 +372,64 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
             raise HTTPException(410, f"{job_id} has no saved work dir (it was submitted in local mode)")
         spec = ledger.job_spec(old)
         spec["exclude"], spec["failures"] = [], {}
+        priority = old["priority"] or 0
+        if principal["max_priority"] is not None:
+            priority = min(priority, principal["max_priority"])
         new_id = ledger.new_job_id()
         shutil.copytree(old_src, job_dir(new_id) / "src")
-        ledger.enqueue(conn, new_id, spec, old["priority"] or 0)
-        scheduler.record(conn, new_id, "submitted", f"retry of {job_id}", source=caller(request))
-        scheduler.record(conn, job_id, "retried", f"as {new_id}", source=caller(request))
+        ledger.enqueue(conn, new_id, spec, priority, client=principal["name"])
+        who = caller(request)
+        src_label = who if principal["role"] == "owner" else f"{principal['name']} ({who})"
+        scheduler.record(conn, new_id, "submitted", f"retry of {job_id}", source=src_label)
+        scheduler.record(conn, job_id, "retried", f"as {new_id}", source=src_label)
         return job_json(wait_for_dispatch(conn, new_id))
 
-    @app.get("/api/events", dependencies=api)
-    def events(job: str = "", limit: int = 100, conn=Depends(db)):
-        return [event_json(e) for e in ledger.events(conn, job or None, limit)]
+    @app.get("/api/events")
+    def events(job: str = "", limit: int = 100, conn=Depends(db), principal=Depends(current_client)):
+        if principal["role"] == "owner":
+            rows = ledger.events(conn, job or None, limit)
+        else:
+            rows = ledger.events_for_client(conn, principal["name"], job or None, limit)
+        return [event_json(e) for e in rows]
 
-    @app.get("/api/jobs", dependencies=api)
-    def jobs(limit: int = 50, conn=Depends(db)):
-        return [job_json(j) for j in ledger.list_jobs(conn, limit)]
+    @app.get("/api/jobs")
+    def jobs(limit: int = 50, conn=Depends(db), principal=Depends(current_client)):
+        if principal["role"] == "owner":
+            rows = ledger.list_jobs(conn, limit)
+        else:
+            rows = ledger.list_jobs_for_client(conn, principal["name"], limit)
+        return [job_json(j) for j in rows]
 
-    @app.get("/api/jobs/{job_id}", dependencies=api)
-    def job(job_id: str, conn=Depends(db)):
-        return job_json(find_job(conn, job_id))
+    @app.get("/api/jobs/by-external/{external_id}")
+    def job_by_external(external_id: str, conn=Depends(db), principal=Depends(current_client)):
+        row = ledger.get_by_external_id(conn, principal["name"], external_id)
+        if row is None:
+            raise HTTPException(404, f"no job for external_id {external_id}")
+        return job_json(row)
 
-    @app.get("/api/jobs/{job_id}/logs", dependencies=api)
-    def logs(job_id: str, tail: int = 100, conn=Depends(db)):
-        job = find_job(conn, job_id)
+    @app.get("/api/jobs/{job_id}")
+    def job(job_id: str, conn=Depends(db), principal=Depends(current_client)):
+        return job_json(find_job(conn, job_id, principal))
+
+    @app.get("/api/jobs/{job_id}/logs")
+    def logs(job_id: str, tail: int = 100, conn=Depends(db), principal=Depends(current_client)):
+        job = find_job(conn, job_id, principal)
         if job["status"] == "queued":
             return {"logs": f"queued: {job['error'] or 'waiting for a backend'}"}
-        if job["backend"] not in BACKENDS:
-            # never reached a backend: the events say why
+        mod = get_backend(job["backend"])
+        if mod is None:
             history = "\n".join(f"{e['at']}  {e['kind']}  {e['message']}"
                                  for e in map(event_json, ledger.events(conn, job_id, tail)))
             return {"logs": f"{job['status']} before reaching any backend: {job['error'] or ''}\n{history}"}
         try:
-            return {"logs": BACKENDS[job["backend"]].logs(cfg, job, tail)}
+            return {"logs": mod.logs(cfg, job, tail)}
         except BackendError as err:
             raise HTTPException(502, str(err))
 
-    @app.get("/api/jobs/{job_id}/outputs", dependencies=api)
-    def outputs(job_id: str, conn=Depends(db)):
-        job = find_job(conn, job_id)
-        if not job["outputs"] and job["status"] in ("done", "failed") and job["backend"] in BACKENDS:
-            # the fetch when the job ended failed or was cut off: try again now
+    @app.get("/api/jobs/{job_id}/outputs")
+    def outputs(job_id: str, conn=Depends(db), principal=Depends(current_client)):
+        job = find_job(conn, job_id, principal)
+        if not job["outputs"] and job["status"] in ("done", "failed") and get_backend(job["backend"]) is not None:
             with scheduler.LOCK:
                 scheduler.collect_outputs(cfg, conn, job)
             job = ledger.get_job(conn, job_id)
@@ -291,25 +449,27 @@ def create_app(cfg=None, db_path=None, run_scheduler=True):
                             filename=f"{job_id}-outputs.tar.gz",
                             background=BackgroundTask(os.unlink, tmp_path))
 
-    @app.post("/api/jobs/{job_id}/cancel", dependencies=api)
-    def cancel(job_id: str, request: Request, conn=Depends(db)):
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel(job_id: str, request: Request, conn=Depends(db), principal=Depends(current_client)):
         with scheduler.LOCK:           # never while the scheduler is submitting it
-            job = find_job(conn, job_id)
+            job = find_job(conn, job_id, principal)
+            who = caller(request)
+            src_label = who if principal["role"] == "owner" else f"{principal['name']} ({who})"
             if job["status"] == "queued":
                 ledger.cancel_queued(conn, job_id)
-                scheduler.record(conn, job_id, "cancelled", "while queued", source=caller(request))
+                scheduler.record(conn, job_id, "cancelled", "while queued", source=src_label)
             elif job["status"] in ledger.ACTIVE:
                 try:
-                    BACKENDS[job["backend"]].cancel(cfg, job)
+                    get_backend(job["backend"]).cancel(cfg, job)
                 except BackendError as err:
                     raise HTTPException(502, str(err))
                 ledger.finish_job(conn, job_id, "cancelled",
                                   scheduler.rate_for(cfg, job["backend"], job["gpu"]))
-                scheduler.record(conn, job_id, "cancelled", f"on {job['backend']}", source=caller(request))
+                scheduler.record(conn, job_id, "cancelled", f"on {job['backend']}", source=src_label)
             return job_json(ledger.get_job(conn, job_id))
 
-    @app.post("/api/adjust", dependencies=api)
-    def adjust(body: AdjustBody, request: Request, conn=Depends(db)):
+    @app.post("/api/adjust")
+    def adjust(body: AdjustBody, request: Request, conn=Depends(db), _owner=Depends(require_owner)):
         ledger.adjust(conn, body.backend, body.amount, body.note)
         scheduler.record(conn, "", "adjust", f"{body.backend} {body.amount:+} {body.note}",
                          source=caller(request))

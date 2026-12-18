@@ -34,9 +34,9 @@ import traceback
 import urllib.request
 
 from . import ledger, router
-from .backends import BACKENDS, BackendError, spark
+from .backends import BACKENDS, BackendError, get_backend, known_backends, spark
 from .backends.common import ACTIVITY, job_dir
-from .config import DATA_DIR
+from .config import DATA_DIR, backend_section
 
 
 log = logging.getLogger("gpupoold")
@@ -56,7 +56,7 @@ STATE = {
 
 
 def rate_for(cfg, backend, gpu):
-    configured = cfg.get(backend, {}).get("rate", {}).get(gpu)
+    configured = backend_section(cfg, backend).get("rate", {}).get(gpu)
     if configured is not None:
         return configured
     discovery = router.discover_backend(cfg, backend)
@@ -67,7 +67,7 @@ def rate_for(cfg, backend, gpu):
 
 
 def account_for(cfg, backend):
-    mod = BACKENDS.get(backend)
+    mod = get_backend(backend)
     fn = getattr(mod, "account_id", None)
     if fn is not None:
         try:
@@ -117,14 +117,19 @@ def charge_probe_time(cfg, conn, job, reason):
     return cost
 
 
-def request_for(spec):
+def request_for(spec, cfg=None):
     now = time.time()
-    exclude = [b for b in BACKENDS if router.given_up(spec, b)]
-    wait = {b: router.cooling(spec, b, now) for b in BACKENDS}
+    names = known_backends(cfg) if cfg else list(BACKENDS)
+    for b in spec.get("failures", {}):
+        if b not in names:
+            names.append(b)
+    exclude = [b for b in names if router.given_up(spec, b)]
+    wait = {b: router.cooling(spec, b, now) for b in names}
     return router.Request(vram_gb=spec.get("vram", 0), hours=spec.get("hours", 1.0),
                           gpu=spec.get("gpu", ""), backend=spec.get("backend", ""),
                           allow_spend=spec.get("allow_spend", False),
-                          exclude=exclude, wait=wait)
+                          exclude=exclude, wait=wait,
+                          allowed_backends=spec.get("allowed_backends"))
 
 
 def record(conn, job_id, kind, message="", source="scheduler", level=logging.INFO):
@@ -149,7 +154,7 @@ def notify(cfg, title, message):
 
 def backend_outcome(cfg, job):
     """Optional structured outcome from the backend (phase, exit_code, reason, cleanup_error)."""
-    fn = getattr(BACKENDS.get(job["backend"]), "outcome_detail", None)
+    fn = getattr(get_backend(job["backend"]), "outcome_detail", None)
     if fn is None:
         return None
     try:
@@ -161,14 +166,11 @@ def backend_outcome(cfg, job):
 def collect_outputs(cfg, conn, job):
     dest = job_dir(job["id"]) / "outputs"
     try:
-        BACKENDS[job["backend"]].fetch(cfg, job, dest)
+        get_backend(job["backend"]).fetch(cfg, job, dest)
         ledger.set_outputs(conn, job["id"], dest)
         record(conn, job["id"], "outputs", f"saved to {dest}")
     except BackendError as err:
         msg = str(err).splitlines()[0] if str(err) else type(err).__name__
-        # Preserve the primary execution/driver failure on failed jobs; keep
-        # fetch failure in the outputs_failed event (and set job.error only if
-        # the job succeeded or had no primary error recorded).
         if job["status"] == "done" or not job["error"]:
             ledger.set_error(conn, job["id"], f"fetch failed: {msg}")
         record(conn, job["id"], "outputs_failed", msg, level=logging.WARNING)
@@ -177,7 +179,7 @@ def collect_outputs(cfg, conn, job):
 def backend_end_time(cfg, job):
     """When the backend says the job ended, if it can tell. Charging from this
     keeps time the daemon was down off the bill."""
-    ended_at = getattr(BACKENDS.get(job["backend"]), "ended_at", None)
+    ended_at = getattr(get_backend(job["backend"]), "ended_at", None)
     if ended_at is None:
         return None
     try:
@@ -226,7 +228,10 @@ def check_status(cfg, job):
     if the answer could not be had. Any exception counts as no answer: a
     corrupt pid file or an unknown backend must not leave a job stuck."""
     try:
-        return BACKENDS[job["backend"]].status(cfg, job), None
+        mod = get_backend(job["backend"])
+        if mod is None:
+            return None, f"unknown backend {job['backend']}"
+        return mod.status(cfg, job), None
     except Exception as err:
         return None, (str(err).splitlines()[0] if str(err) else type(err).__name__)
 
@@ -367,14 +372,14 @@ def dispatch_one(cfg, conn, job):
         if job is None or job["status"] != "queued":
             return False
         spec = ledger.job_spec(job)
-        request = request_for(spec)
+        request = request_for(spec, cfg)
         plan = router.plan(conn, cfg, request, refresh_balances=True)
         if plan.choice is None:
             keep_waiting(cfg, conn, job, request, plan)
             return False
 
         choice = plan.choice
-        backend = BACKENDS[choice.backend]
+        backend = get_backend(choice.backend)
         try:
             ref = backend.remote_ref(cfg, job["id"])
         except Exception as err:

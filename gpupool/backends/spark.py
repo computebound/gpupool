@@ -318,7 +318,9 @@ def balance(cfg, force=False):
     }
 
 
-def run_script(python, script, args, pip):
+def run_script(python, script, args, pip, runner="host", docker_image="", docker_network="none"):
+    if runner == "docker":
+        return docker_run_script(script, args, pip, docker_image, docker_network)
     py = shell_path(python)
     lines = [
         "#!/bin/bash",
@@ -333,13 +335,45 @@ def run_script(python, script, args, pip):
     return "\n".join(lines) + "\n"
 
 
+def docker_run_script(script, args, pip, image, network="none"):
+    """Run a job inside a GPU container mounting only the job folder (no $HOME or host creds)."""
+    inner = []
+    if pip:
+        inner.append(f"python3 -m pip install -q {shlex.join(pip)}")
+    inner.append(f"python3 {shlex.join([script, *args])}")
+    inner_cmd = " && ".join(inner)
+    img = shlex.quote(image or "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
+    net = shlex.quote(network or "none")
+    lines = [
+        "#!/bin/bash",
+        'cd "$(dirname "$0")"',
+        "mkdir -p outputs",
+        "rm -f container.cid",
+        (
+            f'docker run --rm --gpus all --network {net} --cidfile "$PWD/container.cid" '
+            f'--user "$(id -u):$(id -g)" -v "$PWD:/job" -w /job '
+            f'-e GPUPOOL_OUTPUT_DIR=/job/outputs -e PYTHONUNBUFFERED=1 -e HOME=/tmp '
+            f'{img} bash -lc {shlex.quote(inner_cmd)}'
+        ),
+        "echo $? > exit_code",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def submit(cfg, job_id, gpu, workdir, script, args, pip, hours, vram=0, provider_id=""):
     section = cfg["spark"]
     stage = job_dir(job_id) / "spark"
     if stage.exists():
         shutil.rmtree(stage)
     shutil.copytree(workdir, stage, ignore=shutil.ignore_patterns(".git", ".venv", "venv", "outputs"))
-    (stage / "run.sh").write_text(run_script(section["python"], script, args, pip))
+    (stage / "run.sh").write_text(
+        run_script(
+            section["python"], script, args, pip,
+            runner=section.get("runner", "host"),
+            docker_image=section.get("docker_image", ""),
+            docker_network=section.get("docker_network", "none"),
+        )
+    )
 
     remote = remote_dir(cfg, job_id)
     qremote = shell_path(remote)
@@ -386,8 +420,13 @@ def fetch(cfg, job, dest):
 
 def cancel(cfg, job):
     qremote = shell_path(job["remote_ref"])
-    # kill the job's whole process group (run.sh, python, its children)
-    out = ssh(cfg, f"kill -TERM -- -\"$(cat {qremote}/pid)\" 2>/dev/null; "
-                   f"echo 130 > {qremote}/exit_code; echo ok", check=False)
+    # Stop container if running in docker mode, then terminate the host process group.
+    out = ssh(
+        cfg,
+        f"if [ -s {qremote}/container.cid ]; then docker stop -t 10 \"$(cat {qremote}/container.cid)\" 2>/dev/null; fi; "
+        f"kill -TERM -- -\"$(cat {qremote}/pid)\" 2>/dev/null; "
+        f"echo 130 > {qremote}/exit_code; echo ok",
+        check=False,
+    )
     if "ok" not in out:
         raise BackendError(out)
