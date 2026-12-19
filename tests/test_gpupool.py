@@ -484,6 +484,12 @@ def test_external_usage_topups_and_explicit_user_cap(cfg, conn, offline_discover
     p_high = router.plan(conn, cfg, router.Request(vram_gb=48, hours=10.0, gpu="h100", backend="colab"))
     assert p_high.choice is not None and p_high.choice.constraint == "provider_balance"
 
+    # Legacy budget_units from older starter configs must NOT cap pass-through live balance
+    cfg["colab"]["budget_units"] = 200.0
+    offline_discovery["colab_remaining"] = 1332.84
+    b_pass = router.evaluate_budget(conn, cfg, "colab")
+    assert b_pass["left"] == 1332.84 and b_pass["limiting_constraint"] == "provider_balance"
+
     # Explicit user spend_cap tighter than provider balance limits routing & reports user_cap
     cfg["colab"]["spend_cap"] = 50.0
     p_capped = router.plan(conn, cfg, router.Request(vram_gb=48, hours=4.0, gpu="h100", backend="colab"))

@@ -131,22 +131,18 @@ def backend_section(cfg, backend):
 def user_cap_of(cfg, backend):
     """Return explicit user-configured cap (amount, unit, period) or None.
 
-    No implicit default allowances exist in DEFAULTS; a cap is returned only
-    when the user explicitly configured `spend_cap` (or legacy `budget_*`)
-    for that backend.
+    gpupool is pass-through to live provider balances by default. Legacy
+    `budget_*` keys from older starter configs are ignored; a local cap is
+    applied only when the user explicitly sets `spend_cap`.
     """
     section = backend_section(cfg, backend)
-    unit_map = {"kaggle": "hours", "colab": "units", "modal": "dollars"}
-    legacy_key = {"kaggle": "budget_hours", "colab": "budget_units", "modal": "budget_dollars"}
-    unit = section.get("unit") or unit_map.get(backend)
-    period = section.get("cap_period") or section.get("period") or "month"
-
     cap = section.get("spend_cap")
-    if cap is None and backend in legacy_key:
-        cap = section.get(legacy_key[backend])
     if cap is None:
         return None
-    return float(cap), unit or "units", period
+    unit_map = {"kaggle": "hours", "colab": "units", "modal": "dollars"}
+    unit = section.get("unit") or unit_map.get(backend) or "units"
+    period = section.get("cap_period") or section.get("period") or "month"
+    return float(cap), unit, period
 
 
 def budget_of(cfg, backend):
